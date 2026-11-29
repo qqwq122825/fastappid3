@@ -153,7 +153,7 @@ def _write_metadata(upload_dir, meta):
 def _public_metadata(meta):
     fields = ('id', 'name', 'kind', 'size', 'received', 'phase', 'processed',
               'process_total', 'message', 'error', 'result', 'created_at',
-              'updated_at')
+              'updated_at', 'stage_reads')
     return {key: meta.get(key) for key in fields if key in meta}
 
 
@@ -206,6 +206,8 @@ def create_session(upload_dir, name, size, resume_id=''):
     meta = {'id': upload_id, 'name': name, 'kind': suffix[1:], 'size': size,
             'received': 0, 'phase': 'uploading', 'processed': 0,
             'process_total': size, 'message': '等待上传', 'error': '',
+            'stage_reads': {'upload': 0, 'verification': 0,
+                            'extraction': 0, 'preparation': 0},
             'created_at': time.time(), 'updated_at': time.time()}
     with open(_payload_path(upload_dir, upload_id), 'xb'):
         pass
@@ -262,6 +264,9 @@ def append_session(reader, upload_dir, upload_id, offset, length,
             raise UploadError(str(exc)) from exc
         meta['received'] = offset + length
         meta['processed'] = meta['received']
+        stage_reads = dict(meta.get('stage_reads') or {})
+        stage_reads['upload'] = meta['received']
+        meta['stage_reads'] = stage_reads
         meta['message'] = '正在上传'
         _write_metadata(upload_dir, meta)
         return _public_metadata(meta)
@@ -284,6 +289,7 @@ def claim_finalize(upload_dir, upload_id):
     with _session_lock(upload_id):
         meta = _read_metadata(upload_dir, upload_id)
         if meta.get('phase') in ('queued', 'validating', 'extracting', 'analyzing',
+                                 'preparing',
                                  'done', 'error'):
             return False, _public_metadata(meta)
         if int(meta.get('received') or 0) != int(meta.get('size') or 0):
@@ -368,6 +374,12 @@ def finalize_session(upload_dir, upload_id):
         previous = int(meta.get('processed') or 0)
         if done == total or done - previous >= UPLOAD_PART_BYTES:
             meta['processed'], meta['process_total'] = done, total
+            stage_reads = dict(meta.get('stage_reads') or {})
+            if meta.get('phase') == 'extracting':
+                stage_reads['extraction'] = done
+            elif meta.get('phase') == 'validating':
+                stage_reads['verification'] = done
+            meta['stage_reads'] = stage_reads
             _write_metadata(upload_dir, meta)
 
     try:

@@ -30,13 +30,14 @@ from upload_store import (MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_PART_BYTE
                           create_session, finalize_session, save_text,
                           session_record, session_status, stream_text,
                           update_session)
-from gsanode import TaskRunner, TaskSpec
+from gsanode import PreparationService, TaskRunner, TaskSpec
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIVE = os.path.join(HERE, 'data', 'live.json')
 UPLOAD_DIR = os.path.join(HERE, 'data', 'uploads')
 DEFAULT_ACCOUNTS = os.path.join(HERE, 'data', 'accounts.txt')
 ACCOUNT_STATE = os.path.join(HERE, 'data', 'current-accounts.json')
+SOURCE_INDEX_DIR = os.path.join(HERE, 'data', 'source-indexes')
 TASK_STATE = os.path.join(HERE, 'data', 'task-process.json')
 TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-simple')
@@ -44,6 +45,7 @@ DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
 APP_VERSION = '2026.11.29.6'
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
 MAX_JSON_BYTES = 64 * 1024 * 1024
+INLINE_PREPARATION_BYTES = 8 * 1024 * 1024
 
 
 NUM_RE = re.compile(r'([?&]num=)\d+')
@@ -267,6 +269,9 @@ STATE = {
     'processes': 1,
 }
 _ACCOUNT_CACHE = {}
+_SOURCE_PREPARATION = PreparationService(SOURCE_INDEX_DIR)
+_SOURCE_PREP_WORKERS = set()
+_SOURCE_PREP_WORKERS_LOCK = threading.Lock()
 _LOCK = threading.Lock()
 PASSWORD = 'mtx123'          # 默认密码，--password 或 GSA_PASSWORD 可改
 
@@ -384,7 +389,7 @@ def select_account_file(file_id):
     STATE['pending_accounts'] = None
     STATE['take_pending'] = False
     _remember_accounts(path)
-    info = dict(analyse_accounts(path))
+    info = dict(analyse_accounts(path, wait=False))
     info.update(selected=True, file_id=_account_file_id(path))
     return info
 
@@ -446,7 +451,7 @@ def delete_account_files(file_ids):
 
     current = (STATE.get('pending_accounts') if STATE.get('take_pending')
                else STATE.get('accounts')) or DEFAULT_ACCOUNTS
-    info = (dict(analyse_accounts(current)) if os.path.isfile(current)
+    info = (dict(analyse_accounts(current, wait=False)) if os.path.isfile(current)
             else {'name': '', 'total': 0})
     return {'ok': True, 'deleted': deleted_names, 'deleted_count': len(deleted_names),
             'selected': _account_file_id(current), 'accounts': info}
@@ -466,54 +471,85 @@ def _cookie_token():
 
 
 # ---------------------------------------------------------------- 账号解析
-def analyse_accounts(path, progress=None):
-    import collections
+def _analysis_from_prepared(prepared):
+    """Translate one bounded source index into the legacy page shape."""
+    meta = prepared.metadata
+    valid = int(meta.get('total_valid') or 0)
+    bad = int(meta.get('format_errors') or 0)
+    total = valid + bad
+    pw_eq = int(meta.get('password_equals_account') or 0)
+    return {
+        'path': prepared.source_path,
+        'name': os.path.basename(prepared.source_path),
+        'total': total,
+        'valid_total': valid,
+        'format_error': bad,
+        'empty_lines': int(meta.get('empty_lines') or 0),
+        'oversized_lines': int(meta.get('oversized_lines') or 0),
+        'top_domains': list(meta.get('top_domains') or []),
+        'password_equals_account': pw_eq,
+        'password_equals_ratio': round(pw_eq / total * 100, 1) if total else 0,
+        'length_top': list(meta.get('password_lengths') or []),
+        'size': int(meta.get('source_size') or 0),
+        'source_state': 'ready',
+        'stats_approximate': bool(meta.get('stats_approximate')),
+        'index_format_version': int(meta.get('index_format_version') or 0),
+    }
+
+
+def _source_preparation_worker(path):
+    try:
+        _SOURCE_PREPARATION.prepare(path)
+    except Exception:  # durable progress already records the failure type
+        pass
+    finally:
+        with _SOURCE_PREP_WORKERS_LOCK:
+            _SOURCE_PREP_WORKERS.discard(os.path.realpath(path))
+
+
+def _ensure_source_preparation(path):
+    """Schedule at most one in-process worker; the service also locks cross-process."""
+    real = os.path.realpath(path)
+    if _SOURCE_PREPARATION.lookup(real) is not None:
+        return False
+    with _SOURCE_PREP_WORKERS_LOCK:
+        if real in _SOURCE_PREP_WORKERS:
+            return False
+        _SOURCE_PREP_WORKERS.add(real)
+    threading.Thread(target=_source_preparation_worker, args=(real,),
+                     daemon=True, name='source-preparation').start()
+    return True
+
+
+def analyse_accounts(path, progress=None, wait=True):
+    """Reuse the one published preparation result; never rescan in this layer."""
     if not path or not os.path.exists(path):
         return {'error': f'文件不存在: {path}', 'path': path}
+    real = os.path.realpath(path)
     try:
-        mtime = os.path.getmtime(path)
+        prepared = _SOURCE_PREPARATION.lookup(real)
+        if (prepared is None and
+                (wait or os.path.getsize(real) <= INLINE_PREPARATION_BYTES)):
+            prepared = _SOURCE_PREPARATION.prepare(real, progress=progress)
+        if prepared is not None:
+            cache_key = prepared.index_path
+            if _ACCOUNT_CACHE.get('index_path') == cache_key:
+                return _ACCOUNT_CACHE['data']
+            data = _analysis_from_prepared(prepared)
+            _ACCOUNT_CACHE.update(index_path=cache_key, data=data)
+            return data
+        _ensure_source_preparation(real)
+        state = _SOURCE_PREPARATION.progress(real) or {}
+        return {
+            'path': real, 'name': os.path.basename(real), 'total': 0,
+            'valid_total': 0, 'format_error': 0, 'size': os.path.getsize(real),
+            'source_state': 'preparing', 'preparing': True,
+            'processed': int(state.get('bytes_done') or 0),
+            'process_total': int(state.get('bytes_total') or os.path.getsize(real)),
+            'preparation_previous_state': state.get('state') or 'queued',
+        }
     except OSError as exc:
-        return {'error': f'无法读取: {exc}', 'path': path}
-    if _ACCOUNT_CACHE.get('path') == path and _ACCOUNT_CACHE.get('mtime') == mtime:
-        return _ACCOUNT_CACHE['data']
-    domains, lengths = collections.Counter(), collections.Counter()
-    total = bad = pw_eq = 0
-    samples = []
-    size = os.path.getsize(path)
-    with open(path, encoding='utf-8', errors='replace') as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            total += 1
-            if '----' not in line:
-                bad += 1
-                continue
-            account, _, password = line.partition('----')
-            local, _, domain = account.partition('@')
-            domains[domain.lower() or '<no-at>'] += 1
-            if password and password.lower() == local.lower():
-                pw_eq += 1
-            lengths[len(password)] += 1
-            if len(samples) < 3:
-                samples.append(account)
-            if progress and total % 100000 == 0:
-                try:
-                    progress(min(size, handle.buffer.tell()), size)
-                except (AttributeError, OSError):
-                    pass
-    if progress:
-        progress(size, size)
-    data = {
-        'path': path, 'name': os.path.basename(path), 'total': total,
-        'unique_domains': len(domains), 'top_domains': domains.most_common(6),
-        'format_error': bad, 'password_equals_account': pw_eq,
-        'password_equals_ratio': round(pw_eq / total * 100, 1) if total else 0,
-        'length_top': lengths.most_common(5), 'samples': samples,
-        'size': size,
-    }
-    _ACCOUNT_CACHE.update(path=path, mtime=mtime, data=data)
-    return data
+        return {'error': f'无法读取: {exc}', 'path': real}
 
 
 def read_live():
@@ -1258,9 +1294,8 @@ def _expected_total(record):
     if total:
         return total
     accounts = record.get('accounts') or STATE.get('accounts')
-    analysed = analyse_accounts(accounts)
-    available = (max(0, int(analysed.get('total') or 0)
-                     - int(analysed.get('format_error') or 0))
+    analysed = analyse_accounts(accounts, wait=False)
+    available = (max(0, int(analysed.get('valid_total') or 0))
                  if isinstance(analysed, dict) else 0)
     limit = int(record.get('limit') or STATE.get('limit') or 0)
     return min(limit, available) if limit else available
@@ -1440,9 +1475,21 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     flow_timeout = max(1.0, float(timeout or 20.0))
     anisette_timeout = flow_timeout
     limit = max(0, int(limit or 0))
-    account_info = analyse_accounts(accounts)
-    account_total = max(0, int(account_info.get('total') or 0)
-                        - int(account_info.get('format_error') or 0))
+    account_info = analyse_accounts(accounts, wait=False)
+    if account_info.get('preparing'):
+        progress = _SOURCE_PREPARATION.progress(accounts) or {}
+        return {
+            'error': '账号文件正在准备索引，完成后再开始',
+            'preparing': True,
+            'processed': int(progress.get('bytes_done') or 0),
+            'process_total': int(progress.get('bytes_total') or os.path.getsize(accounts)),
+        }
+    if account_info.get('error'):
+        return account_info
+    prepared = _SOURCE_PREPARATION.lookup(accounts)
+    if prepared is None:
+        return {'error': '账号文件准备结果未就绪'}
+    account_total = max(0, int(account_info.get('valid_total') or 0))
     os.makedirs(os.path.dirname(LIVE), exist_ok=True)
     processes = max(1, min(int(processes or 1), 64))
     task_spec = TaskSpec.from_legacy_local(
@@ -1494,7 +1541,8 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         # 多进程分配账号与设备槽位；每个子进程内使用简单线程。
         cmd = [PYTHON, os.path.join(HERE, 'run_mp.py'),
                '--accounts', accounts, '--processes', str(processes),
-               '--threads', str(threads), '--result-prefix', run_out[:-6]]
+               '--threads', str(threads), '--result-prefix', run_out[:-6],
+               '--source-index', prepared.index_path]
         cmd += ['--limit', str(limit)]
         api = proxy_api()
         if not api:
@@ -1704,7 +1752,7 @@ def _finish_uploaded_path(path, progress=None):
             STATE['take_pending'] = False
         _remember_accounts(path)
         _ACCOUNT_CACHE.clear()
-    info = analyse_accounts(path, progress=progress)
+    info = dict(analyse_accounts(path, progress=progress))
     info['uploaded'] = True
     return info
 
@@ -1717,19 +1765,25 @@ def _process_upload_session(upload_id):
         if not path or not os.path.exists(path):
             path = finalize_session(UPLOAD_DIR, upload_id)
             update_session(UPLOAD_DIR, upload_id, final_path=path)
+        current = session_record(UPLOAD_DIR, upload_id)
         size = os.path.getsize(path)
-        update_session(UPLOAD_DIR, upload_id, phase='analyzing', processed=0,
-                       process_total=size, message='正在分析账号文件')
+        stage_reads = dict(current.get('stage_reads') or {})
+        update_session(UPLOAD_DIR, upload_id, phase='preparing', processed=0,
+                       process_total=size, message='正在准备账号索引',
+                       stage_reads=stage_reads)
 
         def progress(done, total):
-            update_session(UPLOAD_DIR, upload_id, phase='analyzing',
+            stage_reads['preparation'] = done
+            update_session(UPLOAD_DIR, upload_id, phase='preparing',
                            processed=done, process_total=total,
-                           message='正在分析账号文件')
+                           message='正在准备账号索引',
+                           stage_reads=dict(stage_reads))
 
         result = _finish_uploaded_path(path, progress=progress)
+        result['stage_reads'] = dict(stage_reads)
         update_session(UPLOAD_DIR, upload_id, phase='done', processed=size,
                        process_total=size, message='处理完成', result=result,
-                       error='')
+                       stage_reads=dict(stage_reads), error='')
     except Exception as exc:                                      # noqa: BLE001
         message = str(exc) if isinstance(exc, UploadError) \
             else f'{type(exc).__name__}: {exc}'
@@ -1815,7 +1869,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Polling also revives processing after a web-service restart;
                 # the in-memory worker registry is deliberately not durable.
                 if status.get('phase') in ('queued', 'validating', 'extracting',
-                                           'analyzing'):
+                                           'analyzing', 'preparing'):
                     _ensure_upload_worker(upload_id)
                 return self._json(status)
             except UploadError as exc:
@@ -1871,7 +1925,7 @@ class Handler(BaseHTTPRequestHandler):
             target = (query.get('path') or [default])[0] or default
             if not _path_allowed(target):
                 return self._json({'error': '只允许读取当前任务文件或 uploads 目录下的文件'})
-            return self._json(analyse_accounts(target))
+            return self._json(analyse_accounts(target, wait=False))
         if self.path.startswith('/api/account-files'):
             return self._json(account_file_history())
         if self.path.startswith('/api/state'):

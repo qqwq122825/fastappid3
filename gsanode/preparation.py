@@ -53,19 +53,8 @@ def _iter_binary_lines(handle, max_record_bytes: int, *,
     handle.seek(start_offset)
     line_start = start_offset
     absolute = start_offset
-    data = bytearray()
+    pending = b""
     oversized = False
-    pending_cr = False
-
-    def append_byte(value: int) -> None:
-        nonlocal oversized
-        if oversized:
-            return
-        if len(data) >= max_record_bytes:
-            data.clear()
-            oversized = True
-            return
-        data.append(value)
 
     while True:
         chunk = handle.read(chunk_size)
@@ -73,39 +62,64 @@ def _iter_binary_lines(handle, max_record_bytes: int, *,
             break
         if on_chunk:
             on_chunk(chunk)
-        for value in chunk:
-            position = absolute
-            absolute += 1
-            if pending_cr:
-                if value == 10:  # CRLF
-                    yield ParsedLine(line_start, absolute,
-                                     None if oversized else bytes(data), oversized)
-                    data.clear(); oversized = False; pending_cr = False
-                    line_start = absolute
-                    continue
-                yield ParsedLine(line_start, position,
-                                 None if oversized else bytes(data), oversized)
-                data.clear(); oversized = False; pending_cr = False
-                line_start = position
-            if value == 13:
-                pending_cr = True
-            elif value == 10:
-                yield ParsedLine(line_start, absolute,
-                                 None if oversized else bytes(data), oversized)
-                data.clear(); oversized = False
-                line_start = absolute
+        chunk_start = absolute
+        absolute += len(chunk)
+        if oversized:
+            data = chunk
+            data_start = chunk_start
+        else:
+            data = pending + chunk
+            data_start = line_start
+        pending = b""
+        cursor = 0
+        size = len(data)
+        while cursor < size:
+            lf = data.find(b"\n", cursor)
+            cr = data.find(b"\r", cursor)
+            if lf < 0:
+                marker = cr
+            elif cr < 0:
+                marker = lf
             else:
-                append_byte(value)
+                marker = min(lf, cr)
+            if marker < 0:
+                break
+            # A CR at the physical end may be the first half of a CRLF split
+            # across chunks. Keep it until the next read (or EOF).
+            if data[marker] == 13 and marker + 1 == size:
+                break
+            delimiter_end = marker + 1
+            if data[marker] == 13 and data[marker + 1] == 10:
+                delimiter_end += 1
+            end = data_start + delimiter_end
+            payload = None if oversized else data[cursor:marker]
+            if payload is not None and len(payload) > max_record_bytes:
+                payload = None
+                oversized = True
+            yield ParsedLine(line_start, end, payload, oversized)
+            line_start = end
+            oversized = False
+            cursor = delimiter_end
+        tail = data[cursor:]
+        if oversized or len(tail) > max_record_bytes:
+            oversized = True
+            pending = b""
+        else:
+            pending = tail
         if progress:
             progress(min(absolute, total_size or absolute))
-    if pending_cr:
-        yield ParsedLine(line_start, absolute,
-                         None if oversized else bytes(data), oversized)
-        data.clear(); oversized = False
+    if pending.endswith(b"\r"):
+        payload = pending[:-1]
+        if len(payload) > max_record_bytes:
+            payload = None
+            oversized = True
+        yield ParsedLine(line_start, absolute, payload, oversized)
         line_start = absolute
-    if data or oversized or line_start < absolute:
+        pending = b""
+        oversized = False
+    if pending or oversized or line_start < absolute:
         yield ParsedLine(line_start, absolute,
-                         None if oversized else bytes(data), oversized)
+                         None if oversized else pending, oversized)
     if progress:
         progress(total_size if total_size is not None else absolute)
 
@@ -231,6 +245,44 @@ class PreparationService:
                 or metadata.get("source_path") != str(source)):
             return None
         return PreparedSource(str(source), str(index_path), metadata)
+
+    def lookup(self, path: str | Path) -> PreparedSource | None:
+        """Return an already published generation without starting a scan."""
+        source = Path(path).expanduser().resolve()
+        try:
+            identity = self._identity(source.stat())
+        except OSError:
+            return None
+        return self._reuse(source, identity)
+
+    def progress(self, path: str | Path) -> dict | None:
+        """Read the last durable preparation state for a source path."""
+        source = Path(path).expanduser().resolve()
+        try:
+            value = json.loads(
+                self._progress_path(source).read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    @classmethod
+    def load_index(cls, index_path: str | Path, source_path: str | Path
+                   ) -> PreparedSource:
+        """Open a published index and verify it still names the same source."""
+        source = Path(source_path).expanduser().resolve()
+        index = Path(index_path).expanduser().resolve()
+        try:
+            metadata = json.loads(index.read_text(encoding="utf-8"))
+            identity = cls._identity(source.stat())
+        except (OSError, ValueError, TypeError) as exc:
+            raise PreparationError(f"cannot load prepared source: {exc}") from exc
+        if metadata.get("index_format_version") != INDEX_FORMAT_VERSION:
+            raise PreparationError("unsupported source index version")
+        if metadata.get("source_path") != str(source):
+            raise PreparationError("source index belongs to another file")
+        if metadata.get("source_identity") != identity:
+            raise SourceChangedError("prepared source identity no longer matches the file")
+        return PreparedSource(str(source), str(index), metadata)
 
     def prepare(self, path: str | Path, *,
                 progress: Callable[[int, int], None] | None = None) -> PreparedSource:

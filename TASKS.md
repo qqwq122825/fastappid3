@@ -22,8 +22,8 @@
 | 本地已有能力 | 原生页面、多进程+同步线程、已有大文件分片上传链；业务/上传测试本次未重新运行 |
 | 本次已确认源码事实 | 页面 analyse_accounts()、父进程 count_accounts() 会扫描；子进程 load_accounts() 全量读取并固定种子洗牌后切片 |
 | 容量语义 | 当前 threads 是每进程线程数；目标 2000 应明确为授权测试的节点总容量上限，不能静默改旧配置解释 |
-| 实现进度 | Task 0～2 ACCEPTED；Task 3 READY；其余 Task NOT_STARTED |
-| 下一步 | 执行 Task 3：上传分析计数统一复用准备结果；启用前仍保持旧执行路径 |
+| 实现进度 | Task 0～3 ACCEPTED；Task 4 READY；其余 Task NOT_STARTED |
+| 下一步 | 执行 Task 4：全链路有界调度；新范围执行路径仍未启用 |
 | 本轮修订源 | /Users/xxx/Documents/并发3/NODE_UPGRADE_PLAN.md |
 | 本轮完善副本 | /Users/xxx/Documents/fast3-device-pool-transaction-PdLPxP/supplemental-node-task-plan-q9mhz69b/MODIFIED_FILE.md |
 
@@ -358,6 +358,15 @@ lease_epoch 每次授权换代单调增加。过期后首次提交的旧批次�
 
 不做：不重写已实现的分片上传，不在 HTTP 请求里装载或分发 10GB 内容。
 
+验收记录（2026-11-29）：
+- 现有 40GB/64MB 断点续传和 TXT/ZIP 发布链未重写，上传后台以 `preparing` 阶段建立唯一索引；
+- 页面分析、历史文件选择、开始任务和 `run_mp` 父进程计数共用已发布元数据，新增 `--source-index` 避免父进程二次全文计数；
+- 大于 8MB 的首次历史文件准备非阻塞返回进度，小文件保持首次点击立即启动的旧体验；重启轮询会恢复后台处理；
+- 上传元数据持久化 upload/verification/extraction/preparation 阶段读取字节，页面元数据不返回账号或密码样本；
+- 6 项 Task 3 专项测试、129 项兼容子集及全量 `unittest` 192 项通过，`py_compile` 与 `git diff --check` 通过；
+- `loop_1G.txt` 只读离线预验收：1,073,741,796 字节、26,441,179 条，分块扫描从 88.52s 优化到 30.34s；复用 READY 索引 0.06s 且 `scan_count=0`；8 进程×100 线程有界离线消费 25.086s，1,054,025 条/秒，0 网络请求，范围无交叉无遗漏，子进程峰值 RSS 合计 376,471,552 字节；
+- 未启用 Task 5 的范围执行，`simple.py` 仍是旧全量装载；未部署、未发起真实网络业务请求。
+
 ### Task 4：全链路有界调度
 
 前置：Task 3。
@@ -631,7 +640,7 @@ lease_epoch 每次授权换代单调增加。过期后首次提交的旧批次�
 
 ## 15. 下一步与继续规则
 
-用户已经批准按顺序开始开发。Task 0～2 已通过；下一步只执行 Task 3：上传分析计数统一复用准备结果，新索引未 READY 前仍使用旧执行路径；不能跳到 NodeAgent、总控界面或 2000 线程真实请求。
+用户已经批准按顺序开始开发。Task 0～3 已通过；下一步只执行 Task 4：全链路有界调度，Task 5 前仍不使用新范围执行路径；不能跳到 NodeAgent、总控界面或 2000 线程真实请求。
 
 后续继续时先读当前状态、Task 状态和最近验收记录，执行第一个未验收任务。Task 1 只包接口；Task 2 实现单一准备者；Task 3 接入上传/页面/计数复用；Task 5 才替换多进程范围执行；Task 7 形成当前本地版本准入。Task 8 后再连接真实总控；11A/11B 通过后仅运行 11C 的授权合成单片验收，Task 11 ACCEPTED 后才开放一般 managed 准入。
 

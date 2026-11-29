@@ -26,7 +26,7 @@ if os.path.isdir(os.path.join(HERE, 'fastcheck')):
 from simple import (histogram_median, histogram_value_at, proxy_api_default,
                     write_startup_live)     # noqa: E402  凭据统一从 secrets/env 读
 from fastcheck.devices import registered_device_slots  # noqa: E402
-from gsanode import TaskRunner, TaskSpec  # noqa: E402
+from gsanode import PreparationService, TaskRunner, TaskSpec  # noqa: E402
 _LOCAL_PYTHON = os.path.join(HERE, '.venv', 'bin', 'python')
 PYTHON = _LOCAL_PYTHON if os.path.exists(_LOCAL_PYTHON) else sys.executable
 DATA = os.path.join(HERE, 'data')
@@ -34,7 +34,9 @@ LIVE = os.path.join(DATA, 'live.json')
 WORKER = os.path.join(HERE, 'simple.py')
 
 
-def count_accounts(path):
+def count_accounts(path, source_index=''):
+    if source_index:
+        return PreparationService.load_index(source_index, path).total
     n = 0
     with open(path, encoding='utf-8', errors='replace') as handle:
         for line in handle:
@@ -370,6 +372,8 @@ def main():
     ap.add_argument('--offset', type=int, default=0)
     ap.add_argument('--result-prefix', default='', dest='result_prefix',
                     help='Per-process JSONL prefix for this task')
+    ap.add_argument('--source-index', default='', dest='source_index',
+                    help='Published source metadata; avoids a second full count scan')
     ap.add_argument('--slot-base', type=int, default=0, dest='slot_base')
     ap.add_argument('--device-root', default='./data/devices-simple', dest='device_root')
     ap.add_argument('--per-ip', type=int, default=1, dest='per_ip',
@@ -413,7 +417,7 @@ def main():
             except OSError:
                 pass
 
-    total = count_accounts(args.accounts)
+    total = count_accounts(args.accounts, args.source_index)
     jobs = build_jobs(args, total)
     startup_started = time.monotonic()
     write_startup_live(
