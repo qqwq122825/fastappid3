@@ -44,6 +44,29 @@ from upload_store import (UPLOAD_PART_BYTES, append_session, claim_finalize,  # 
 
 GIB = 1024 ** 3
 MIB = 1024 ** 2
+DEFAULT_BUDGET_PATH = ROOT / 'tests' / 'fixtures' / 'task0_test_budget.json'
+
+
+def _load_frozen_budget(path: str | Path) -> dict:
+    with Path(path).open(encoding='utf-8') as handle:
+        value = json.load(handle)
+    required = (
+        'memory_budget_bytes', 'outbox_budget_bytes',
+        'stop_deadline_seconds', 'ui_p95_limit_ms',
+        'rate_limit_requests_per_second', 'ready_queue_max_records',
+        'pipeline_max_records', 'pipeline_max_bytes',
+    )
+    if value.get('schema_version') != 1 or value.get('synthetic_only') is not True:
+        raise RuntimeError('Task 0 synthetic budget is invalid')
+    if any(not isinstance(value.get(key), int) or value[key] <= 0
+           for key in required):
+        raise RuntimeError('Task 0 synthetic budget has invalid limits')
+    return value
+
+
+def _partition(total: int, index: int, count: int) -> int:
+    base, extra = divmod(max(0, int(total)), max(1, int(count)))
+    return base + (1 if int(index) < extra else 0)
 
 
 def _write_json(path: Path, payload: dict) -> None:
@@ -266,6 +289,26 @@ def _execute_range(payload: dict, reports) -> None:
         network_lock = threading.Lock()
         network_latencies = []
         worker_errors = []
+        sampler_stop = threading.Event()
+        scheduler_peaks = {
+            'ready': 0, 'delayed': 0, 'inflight': 0,
+            'admitted': 0, 'admitted_bytes': 0,
+        }
+
+        def sample_queues():
+            nonlocal queue_peak
+            while not sampler_stop.is_set():
+                snapshot = scheduler.snapshot()
+                for key in scheduler_peaks:
+                    scheduler_peaks[key] = max(
+                        scheduler_peaks[key], int(snapshot.get(key) or 0))
+                try:
+                    depth = results.qsize()
+                except (NotImplementedError, OSError):
+                    depth = 0
+                with queue_peak_lock:
+                    queue_peak = max(queue_peak, depth)
+                sampler_stop.wait(0.002)
 
         def merge_results():
             nonlocal persisted
@@ -304,6 +347,9 @@ def _execute_range(payload: dict, reports) -> None:
         merger = threading.Thread(target=merge_results,
                                   name='fixture-result-merger', daemon=True)
         merger.start()
+        sampler = threading.Thread(target=sample_queues,
+                                   name='fixture-queue-sampler', daemon=True)
+        sampler.start()
 
         def run_worker():
             nonlocal queue_peak, network_remaining, stop_claimed
@@ -357,6 +403,7 @@ def _execute_range(payload: dict, reports) -> None:
         scheduler.stop()
         workers_done.set()
         merger.join()
+        sampler_stop.set(); sampler.join(2)
         if worker_errors:
             raise RuntimeError('loopback worker failed: ' + worker_errors[0])
         producer_error = scheduler.producer_error()
@@ -371,6 +418,7 @@ def _execute_range(payload: dict, reports) -> None:
             'row_count': payload['row_count'], 'persisted_this_phase': persisted,
             'stop_claimed': stop_claimed,
             'checkpoint': checkpoint, 'scheduler': snapshot,
+            'scheduler_peaks': scheduler_peaks,
             'result_queue_peak': queue_peak,
             'source_read_bytes': source.last_read_bytes,
             'source_seek_offset': source.last_seek_offset,
@@ -400,7 +448,11 @@ def _run_phase(jobs: list[dict], common: dict, phase: str,
         payload = dict(common, index=job['index'], phase=phase,
                        row_start=job['offset'], row_count=job['limit'],
                        threads=job['threads'],
-                       ledger_path=job['ledger_path'])
+                       ledger_path=job['ledger_path'],
+                       ready_max=job['ready_max'],
+                       scheduler_records=job['scheduler_records'],
+                       scheduler_bytes=job['scheduler_bytes'],
+                       result_queue=job['result_queue'])
         if phase != 'stop':
             payload['network_probes'] = 0
         if stop_records:
@@ -450,6 +502,12 @@ def _run_phase(jobs: list[dict], common: dict, phase: str,
         'source_read_bytes': sum(item['source_read_bytes'] for item in rows),
         'result_queue_peak_sum': sum(
             item['result_queue_peak'] for item in rows),
+        'scheduler_peak_ready_sum': sum(
+            item['scheduler_peaks']['ready'] for item in rows),
+        'scheduler_peak_admitted_sum': sum(
+            item['scheduler_peaks']['admitted'] for item in rows),
+        'scheduler_peak_bytes_sum': sum(
+            item['scheduler_peaks']['admitted_bytes'] for item in rows),
         'network_probe_count': sum(
             item['network_probe_count'] for item in rows),
         'network_probe_p95_ms': max(
@@ -540,6 +598,20 @@ def _percentile(values, fraction: float) -> float:
 
 def run_acceptance(args) -> dict:
     started = time.monotonic()
+    frozen_budget = _load_frozen_budget(args.budget_file)
+    configured = {
+        'memory_budget_bytes': args.rss_budget_mib * MIB,
+        'stop_deadline_seconds': args.stop_deadline_seconds,
+        'ui_p95_limit_ms': args.ui_p95_limit_ms,
+        'ready_queue_max_records': args.ready_max,
+        'pipeline_max_records': args.scheduler_records,
+        'pipeline_max_bytes': args.scheduler_mib * MIB,
+    }
+    for key, value in configured.items():
+        if value > frozen_budget[key]:
+            raise RuntimeError(
+                f'configured {key}={value} exceeds frozen Task 0 budget '
+                f'{frozen_budget[key]}')
     work = Path(args.work_dir).expanduser().resolve()
     work.mkdir(parents=True, exist_ok=True)
     report_path = work / 'task7-report.json'
@@ -597,11 +669,24 @@ def run_acceptance(args) -> dict:
                                  args.total_concurrency):
         raise AssertionError('total concurrency budget was not preserved')
     ledgers = work / 'ledgers'; ledgers.mkdir(exist_ok=True)
-    jobs = [{
-        'index': item.index, 'offset': item.row_start,
-        'limit': item.row_count, 'threads': item.threads,
-        'ledger_path': str(ledgers / f'p{item.index}.sqlite3'),
-    } for item in plan.ranges]
+    jobs = []
+    for item in plan.ranges:
+        index = item.index
+        jobs.append({
+            'index': index, 'offset': item.row_start,
+            'limit': item.row_count, 'threads': item.threads,
+            'ledger_path': str(ledgers / f'p{index}.sqlite3'),
+            # Task 0 freezes process-group budgets. Partition them instead of
+            # silently multiplying each limit by the process count.
+            'ready_max': max(1, _partition(
+                args.ready_max, index, plan.process_count)),
+            'scheduler_records': max(1, _partition(
+                args.scheduler_records, index, plan.process_count)),
+            'scheduler_bytes': max(1024, _partition(
+                args.scheduler_mib * MIB, index, plan.process_count)),
+            'result_queue': max(1, _partition(
+                args.result_queue, index, plan.process_count)),
+        })
     stages['plan'] = {
         'processes': plan.process_count, 'total_threads': plan.total_threads,
         'ranges': jobs,
@@ -609,10 +694,6 @@ def run_acceptance(args) -> dict:
     common = {
         'source_path': str(uploaded), 'index_path': prepared.index_path,
         'source_identity': prepared.metadata['source_sha256'],
-        'ready_max': args.ready_max,
-        'scheduler_records': args.scheduler_records,
-        'scheduler_bytes': args.scheduler_mib * MIB,
-        'result_queue': args.result_queue,
         'commit_batch': args.commit_batch,
         'phase_timeout': args.phase_timeout,
         'network_probes': args.network_probes_per_process,
@@ -635,16 +716,41 @@ def run_acceptance(args) -> dict:
         'kind': 'controlled_localhost_http',
         'third_party': False, 'requests_received': loopback.requests,
         'requests_completed': stopped['network_probe_count'],
+        'requests_per_second': (
+            stopped['network_probe_count'] / max(stopped['wall_seconds'], 1e-9)),
         'p95_ms': stopped['network_probe_p95_ms'],
         'max_ms': stopped['network_probe_max_ms'],
     }
+    if (stages['loopback']['requests_per_second']
+            > frozen_budget['rate_limit_requests_per_second']):
+        raise AssertionError('loopback rate exceeded frozen Task 0 limit')
     committed_after_stop = sum(
         item['checkpoint']['committed'] for item in stopped['workers'])
     if not 0 < committed_after_stop < expected_execution_total:
         raise AssertionError('STOP phase did not leave resumable work')
+    if stopped['wall_seconds'] > args.stop_deadline_seconds:
+        raise AssertionError(
+            f'STOP deadline exceeded: {stopped["wall_seconds"]:.3f}s > '
+            f'{args.stop_deadline_seconds:.3f}s')
     stages['stop'] = stopped
     resumed = _run_phase(jobs, common, 'resume')
     stages['resume'] = resumed
+    for phase in (stopped, resumed):
+        observed_limits = {
+            'ready records': (
+                phase['scheduler_peak_ready_sum'], args.ready_max),
+            'admitted records': (
+                phase['scheduler_peak_admitted_sum'], args.scheduler_records),
+            'admitted bytes': (
+                phase['scheduler_peak_bytes_sum'], args.scheduler_mib * MIB),
+            'result records': (
+                phase['result_queue_peak_sum'], args.result_queue),
+        }
+        for label, (observed, limit) in observed_limits.items():
+            if observed > limit:
+                raise AssertionError(
+                    f'{phase["phase"]} {label} budget exceeded: '
+                    f'{observed} > {limit}')
     verification = _verify_ledgers(
         jobs, expected_execution_total, expected_start=args.offset)
     stages['verification'] = verification
@@ -676,12 +782,22 @@ def run_acceptance(args) -> dict:
             'physical_source_required': not bool(args.source),
         },
         'budgets': {
+            'budget_file': str(Path(args.budget_file).resolve()),
             'rss_budget_bytes': args.rss_budget_mib * MIB,
             'peak_process_group_rss_bytes': peak_rss,
-            'ready_max_per_process': args.ready_max,
-            'scheduler_records_per_process': args.scheduler_records,
-            'scheduler_bytes_per_process': args.scheduler_mib * MIB,
-            'result_queue_per_process': args.result_queue,
+            'outbox_budget_bytes': frozen_budget['outbox_budget_bytes'],
+            'observed_managed_outbox_bytes': 0,
+            'stop_deadline_seconds': args.stop_deadline_seconds,
+            'observed_stop_seconds': stopped['wall_seconds'],
+            'ui_p95_limit_ms': args.ui_p95_limit_ms,
+            'ready_max_process_group': sum(
+                item['ready_max'] for item in jobs),
+            'scheduler_records_process_group': sum(
+                item['scheduler_records'] for item in jobs),
+            'scheduler_bytes_process_group': sum(
+                item['scheduler_bytes'] for item in jobs),
+            'result_queue_process_group': sum(
+                item['result_queue'] for item in jobs),
             'max_read_amplification': args.max_read_amplification,
             'observed_read_amplification': read_amplification,
         },
@@ -696,6 +812,7 @@ def run_acceptance(args) -> dict:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work-dir', required=True)
+    parser.add_argument('--budget-file', default=str(DEFAULT_BUDGET_PATH))
     parser.add_argument('--source', default='',
                         help='existing UTF-8 fixture; generation is skipped')
     parser.add_argument('--size-gib', type=float, default=10.0)
@@ -709,13 +826,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help='durable rows per process before graceful STOP')
     parser.add_argument('--checkpoint-every', type=int, default=10000)
     parser.add_argument('--checkpoint-bytes', type=int, default=4 * MIB)
-    parser.add_argument('--ready-max', type=int, default=4096)
-    parser.add_argument('--scheduler-records', type=int, default=8192)
+    parser.add_argument('--ready-max', type=int, default=8192,
+                        help='process-group ready-record budget')
+    parser.add_argument('--scheduler-records', type=int, default=16384,
+                        help='process-group admitted-record budget')
     parser.add_argument('--scheduler-mib', type=int, default=64)
-    parser.add_argument('--result-queue', type=int, default=2048)
+    parser.add_argument('--result-queue', type=int, default=8192,
+                        help='process-group result queue budget')
     parser.add_argument('--commit-batch', type=int, default=256)
     parser.add_argument('--network-probes-per-process', type=int, default=4)
-    parser.add_argument('--rss-budget-mib', type=int, default=16384)
+    parser.add_argument('--rss-budget-mib', type=int, default=1024)
+    parser.add_argument('--stop-deadline-seconds', type=float, default=10.0)
+    parser.add_argument('--ui-p95-limit-ms', type=float, default=500.0)
     parser.add_argument('--max-read-amplification', type=float, default=1.35)
     parser.add_argument('--phase-timeout', type=float, default=7200)
     return parser

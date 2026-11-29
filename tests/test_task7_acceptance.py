@@ -1,8 +1,10 @@
 from pathlib import Path
+import json
 import tempfile
 import unittest
 
 from scripts.task7_acceptance import build_parser, run_acceptance
+from scripts.task7_ui_probe import _assert_loopback, percentile
 
 
 class Task7AcceptanceHarnessTest(unittest.TestCase):
@@ -46,9 +48,39 @@ class Task7AcceptanceHarnessTest(unittest.TestCase):
 
     def test_formal_defaults_are_frozen(self):
         args = build_parser().parse_args(['--work-dir', '/tmp/task7'])
+        budget = json.loads(Path(args.budget_file).read_text())
         self.assertEqual(10.0, args.size_gib)
         self.assertEqual(12, args.processes)
         self.assertEqual(2000, args.total_concurrency)
+        self.assertEqual(
+            budget['memory_budget_bytes'], args.rss_budget_mib * 1024 ** 2)
+        self.assertEqual(
+            budget['ready_queue_max_records'], args.ready_max)
+        self.assertEqual(
+            budget['pipeline_max_records'], args.scheduler_records)
+        self.assertEqual(
+            budget['pipeline_max_bytes'], args.scheduler_mib * 1024 ** 2)
+        self.assertEqual(
+            budget['stop_deadline_seconds'], args.stop_deadline_seconds)
+        self.assertEqual(budget['ui_p95_limit_ms'], args.ui_p95_limit_ms)
+
+    def test_configuration_cannot_exceed_frozen_process_group_budget(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = build_parser().parse_args([
+                '--work-dir', root,
+                '--size-gib', str(1 / 1024),
+                '--rss-budget-mib', '1025',
+            ])
+            with self.assertRaisesRegex(
+                    RuntimeError, 'exceeds frozen Task 0 budget'):
+                run_acceptance(args)
+            self.assertEqual([], list(Path(root).iterdir()))
+
+    def test_ui_probe_rejects_non_loopback_and_uses_nearest_rank(self):
+        self.assertEqual(3.0, percentile([1, 2, 3], 0.95))
+        _assert_loopback('http://127.0.0.1:8778', ['127.0.0.1'])
+        with self.assertRaises(ValueError):
+            _assert_loopback('https://example.com', ['127.0.0.1'])
 
 
 if __name__ == '__main__':
