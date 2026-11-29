@@ -27,8 +27,8 @@ from simple import (histogram_median, histogram_value_at, proxy_api_default,
                     write_startup_live)     # noqa: E402  凭据统一从 secrets/env 读
 from fastcheck.devices import registered_device_slots  # noqa: E402
 from gsanode import PreparationService, TaskRunner, TaskSpec  # noqa: E402
-_LOCAL_PYTHON = os.path.join(HERE, '.venv', 'bin', 'python')
-PYTHON = _LOCAL_PYTHON if os.path.exists(_LOCAL_PYTHON) else sys.executable
+from platform_runtime import utf8_child_environment, venv_python  # noqa: E402
+PYTHON = venv_python(HERE)
 DATA = os.path.join(HERE, 'data')
 LIVE = os.path.join(DATA, 'live.json')
 WORKER = os.path.join(HERE, 'simple.py')
@@ -138,7 +138,8 @@ def spawn(args, jobs):
         log = open(os.path.join(DATA, f'mp-p{job["index"]}.log'), 'w', encoding='utf-8')
         try:
             proc = subprocess.Popen(
-                cmd, cwd=HERE, stdout=log, stderr=subprocess.STDOUT)
+                cmd, cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
+                env=utf8_child_environment())
         finally:
             # The child owns its duplicated stdout descriptor after Popen.
             # Close the parent wrapper so repeated runs do not leak log FDs.

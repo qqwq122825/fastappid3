@@ -214,6 +214,11 @@ class PreparationService:
 
     @staticmethod
     def _fsync_directory(directory: Path) -> None:
+        # POSIX can fsync a directory descriptor to make the preceding rename
+        # durable. Windows rejects opening directories through os.open with
+        # PermissionError; os.replace has already published the file there.
+        if os.name == "nt":
+            return
         descriptor = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(descriptor)
@@ -244,6 +249,38 @@ class PreparationService:
                 or metadata.get("source_identity") != identity
                 or metadata.get("source_path") != str(source)):
             return None
+        return PreparedSource(str(source), str(index_path), metadata)
+
+    def _import_companion(self, source: Path, identity: dict) -> PreparedSource | None:
+        """Publish the trusted sparse index emitted by our large-file generator."""
+        companion = Path(str(source) + ".idcheck-index.json")
+        try:
+            metadata = json.loads(companion.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        if (metadata.get("companion_format") != "idcheck-generated-index-v1"
+                or metadata.get("index_format_version") != INDEX_FORMAT_VERSION
+                or metadata.get("source_path") != str(source)
+                or metadata.get("source_identity") != identity
+                or int(metadata.get("source_size") or -1) != int(identity["size"])):
+            return None
+        checkpoints = metadata.get("checkpoints")
+        if (not isinstance(checkpoints, list) or not checkpoints
+                or checkpoints[0] != [0, 0]
+                or int(metadata.get("total_valid") or 0) < 1):
+            return None
+        index_name = (f"{str(metadata.get('source_sha256') or '')[:32]}"
+                      f"-v{INDEX_FORMAT_VERSION}.fidx")
+        if len(index_name) < 40:
+            return None
+        index_path = self.index_dir / index_name
+        self._atomic_json(index_path, metadata)
+        self._atomic_json(self._locator_path(source), {
+            "source_path": str(source), "source_identity": identity,
+            "source_sha256": metadata["source_sha256"],
+            "index_name": index_name,
+            "index_format_version": INDEX_FORMAT_VERSION,
+        })
         return PreparedSource(str(source), str(index_path), metadata)
 
     def lookup(self, path: str | Path) -> PreparedSource | None:
@@ -305,6 +342,16 @@ class PreparationService:
                     "updated_at": time.time(),
                 })
                 return reused
+            imported = self._import_companion(source, identity)
+            if imported is not None:
+                self._atomic_json(self._progress_path(source), {
+                    "state": "ready", "source_path": str(source),
+                    "bytes_done": int(identity["size"]),
+                    "bytes_total": int(identity["size"]),
+                    "index_path": imported.index_path,
+                    "imported_companion": True, "updated_at": time.time(),
+                })
+                return imported
             with self._scan_lock:
                 self.scan_count += 1
             self._atomic_json(self._progress_path(source), {

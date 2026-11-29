@@ -932,7 +932,7 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('startup.public_header_waiting', web.PAGE)
         self.assertIn('startup.threads_created', web.PAGE)
         self.assertIn('startup.business_inflight', web.PAGE)
-        self.assertIn('id="versionTag">v2026.11.29.9', web.PAGE)
+        self.assertIn('id="versionTag">v2026.11.29.14', web.PAGE)
         self.assertEqual(2, web.PAGE.count("s>=60?Math.floor(s/60)+'分'+Math.ceil(s%60)+'秒'"))
         self.assertIn('const MAX_UPLOAD_BYTES = 40 * 1024 * 1024 * 1024;', web.PAGE)
         self.assertIn('if(file.size > MAX_UPLOAD_BYTES)', web.PAGE)

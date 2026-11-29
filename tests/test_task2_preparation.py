@@ -4,12 +4,20 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from gsanode.preparation import (INDEX_FORMAT_VERSION, IndexedLocalFileSource,
                                  PreparationService, SourceChangedError)
 
 
 class Task2PreparationTest(unittest.TestCase):
+    def test_windows_skips_unsupported_directory_fsync(self):
+        fixture = Path("fixture-directory")
+        with mock.patch("gsanode.preparation.os.name", "nt"), \
+             mock.patch("gsanode.preparation.os.open") as open_directory:
+            PreparationService._fsync_directory(fixture)
+        open_directory.assert_not_called()
+
     def make_service(self, root, **overrides):
         options = dict(checkpoint_every=3, checkpoint_bytes=64,
                        max_record_bytes=128, lock_timeout=5)

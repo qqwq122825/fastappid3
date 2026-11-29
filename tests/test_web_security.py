@@ -302,7 +302,7 @@ class ConsoleRequestTests(unittest.TestCase):
             self.assertEqual(3, state['device_registered'])
             self.assertEqual(3, state['device_ready'])
             self.assertEqual(3, state['device_total'])
-        self.assertEqual('2026.11.29.9', state['version'])
+        self.assertEqual('2026.11.29.14', state['version'])
 
     def test_linux_process_group_cpu_sums_parent_and_children(self):
         parent = '1 (parent) S 0 77 0 0 0 0 0 0 0 0 200 100 0 0 0 0 0 0 0 0\n'
@@ -479,6 +479,51 @@ class ConsoleRequestTests(unittest.TestCase):
                 self.assertIsNone(web._resolve_account_file_id('../fixture.txt'))
                 with patch.object(web, 'is_running', return_value=True):
                     self.assertIn('任务运行中', web.select_account_file('fixture.txt')['error'])
+
+    def test_local_mode_selects_external_txt_without_copying(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'large.txt')
+            with open(path, 'w', encoding='utf-8') as handle:
+                handle.write('fixture@example.com----password\n')
+            state_file = os.path.join(directory, 'current-accounts.json')
+            state = dict(web.STATE)
+            state.update(accounts=web.DEFAULT_ACCOUNTS, pending_accounts=None,
+                         take_pending=False)
+            with patch.object(web, 'LOCAL_FILE_ACCESS', True), \
+                 patch.object(web, 'ACCOUNT_STATE', state_file), \
+                 patch.object(web, 'STATE', state), \
+                 patch.object(web, 'is_running', return_value=False), \
+                 patch.object(web, 'analyse_accounts', return_value={
+                     'path': path, 'name': 'large.txt', 'total': 1}):
+                result = web.select_local_account_path(path)
+                history = web.account_file_history()
+            self.assertTrue(result['local_path'])
+            self.assertEqual(os.path.realpath(path), state['accounts'])
+            self.assertEqual('__local__', history['selected'])
+            self.assertFalse(next(row for row in history['files']
+                                  if row['id'] == '__local__')['deletable'])
+            self.assertTrue(os.path.isfile(path))
+
+    def test_local_path_endpoint_requires_loopback_host_and_client(self):
+        handler = make_handler('/api/select-local-file', {'path': 'C:\\data\\x.txt'},
+                               cookie=self.cookie())
+        handler.client_address = ('127.0.0.1', 12345)
+        handler.headers['Host'] = '127.0.0.1:8777'
+        with patch.object(web, 'LOCAL_FILE_ACCESS', True), \
+             patch.object(web, 'select_local_account_path',
+                          return_value={'ok': True}) as select:
+            self.assertEqual({'ok': True}, handler._do_post())
+        select.assert_called_once_with('C:\\data\\x.txt')
+
+        remote = make_handler('/api/select-local-file', {'path': 'C:\\data\\x.txt'},
+                              cookie=self.cookie())
+        remote.client_address = ('203.0.113.10', 12345)
+        remote.headers['Host'] = 'server.example:8777'
+        with patch.object(web, 'LOCAL_FILE_ACCESS', True), \
+             patch.object(web, 'select_local_account_path') as select:
+            response = remote._do_post()
+        self.assertIn('127.0.0.1', response['error'])
+        select.assert_not_called()
 
     def test_cached_account_delete_removes_selected_and_picks_newest_fallback(self):
         with tempfile.TemporaryDirectory() as directory:

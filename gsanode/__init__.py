@@ -1,6 +1,11 @@
 """Execution contracts shared by the local controller and future NodeAgent."""
 
 from .account_source import AccountRecord, AccountSource, LegacyListAccountSource
+from .byte_range_source import (BOUNDARY_RULE_VERSION, PARSER_VERSION,
+                                ByteRangeAccountSource, ByteShard,
+                                ByteShardPlan, LineKind, PhysicalLine,
+                                SourceIdentity, UnsupportedSourceEncoding,
+                                align_line_start, plan_byte_shards)
 from .preparation import (IndexedLocalFileSource, PreparedSource,
                           PreparationService, SourceChangedError)
 from .result_sink import CallbackResultSink, ResultSink
@@ -10,10 +15,14 @@ from .runner import LegacyRunPlan, ProcessRange, TaskRunner
 from .task_spec import ExecutionSpec, SourceSpec, TaskSpec
 
 __all__ = [
-    "AccountRecord", "AccountSource", "CallbackResultSink", "ExecutionSpec",
+    "AccountRecord", "AccountSource", "BOUNDARY_RULE_VERSION",
+    "ByteRangeAccountSource", "ByteShard", "ByteShardPlan",
+    "CallbackResultSink", "ExecutionSpec", "LineKind", "PhysicalLine",
     "IndexedLocalFileSource", "LedgerIdentityError", "LocalResultLedger",
     "LegacyListAccountSource", "LegacyRunPlan", "LOCAL_RESULT_VERSION",
     "PreparedSource", "PreparationService", "ProcessRange", "ResultSink",
-    "SourceChangedError", "SourceSpec", "TaskRunner", "TaskSpec",
+    "SourceChangedError", "SourceIdentity", "SourceSpec", "TaskRunner", "TaskSpec",
+    "UnsupportedSourceEncoding", "align_line_start", "plan_byte_shards",
+    "PARSER_VERSION",
     "CHECKPOINT_VERSION",
 ]

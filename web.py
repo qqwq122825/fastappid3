@@ -11,6 +11,7 @@ import argparse
 import array
 import collections
 import hashlib
+import ipaddress
 import json
 import os
 import platform
@@ -31,6 +32,11 @@ from upload_store import (MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_PART_BYTE
                           session_record, session_status, stream_text,
                           update_session)
 from gsanode import PreparationService, TaskRunner, TaskSpec
+from platform_runtime import (IS_WINDOWS, stop_windows_process_tree,
+                              task_popen_kwargs, utf8_child_environment,
+                              venv_python, windows_pid_start_token,
+                              windows_process_alive,
+                              windows_process_tree_cpu_seconds)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIVE = os.path.join(HERE, 'data', 'live.json')
@@ -42,7 +48,9 @@ TASK_STATE = os.path.join(HERE, 'data', 'task-process.json')
 TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-simple')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.11.29.9'
+APP_VERSION = '2026.11.29.14'
+LOCAL_FILE_ACCESS = os.environ.get('GSA_LOCAL_FILE_ACCESS', '').strip().lower() in (
+    '1', 'true', 'yes', 'on')
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
 MAX_JSON_BYTES = 64 * 1024 * 1024
 INLINE_PREPARATION_BYTES = 8 * 1024 * 1024
@@ -251,7 +259,7 @@ def proxy_api():
         except (OSError, ValueError):
             continue
     return ''
-PYTHON = os.path.join(HERE, '.venv', 'bin', 'python')
+PYTHON = venv_python(HERE)
 MAX_THREADS = 2000
 
 STATE = {
@@ -277,7 +285,7 @@ PASSWORD = 'mtx123'          # 默认密码，--password 或 GSA_PASSWORD 可改
 
 
 def _persistent_account_path(path):
-    """只接受服务器 data/accounts.txt 或 data/uploads/ 里的文件。"""
+    """接受管理上传；本地模式还可直接引用本机 txt。"""
     if not path:
         return None
     real = os.path.realpath(str(path))
@@ -287,6 +295,8 @@ def _persistent_account_path(path):
     except ValueError:
         in_uploads = False
     if real == os.path.realpath(DEFAULT_ACCOUNTS) or in_uploads:
+        return real
+    if LOCAL_FILE_ACCESS and os.path.splitext(real)[1].lower() == '.txt':
         return real
     return None
 
@@ -330,6 +340,12 @@ def _account_file_id(path):
         return None
     if real == os.path.realpath(DEFAULT_ACCOUNTS):
         return '__default__'
+    uploads = os.path.realpath(UPLOAD_DIR)
+    try:
+        if os.path.commonpath((real, uploads)) != uploads:
+            return '__local__'
+    except ValueError:
+        return '__local__'
     return os.path.basename(real)
 
 
@@ -338,6 +354,10 @@ def _resolve_account_file_id(file_id):
     file_id = str(file_id or '')
     if file_id == '__default__':
         candidate = os.path.realpath(DEFAULT_ACCOUNTS)
+    elif file_id == '__local__' and LOCAL_FILE_ACCESS:
+        candidate = (STATE.get('pending_accounts') if STATE.get('take_pending')
+                     else STATE.get('accounts'))
+        candidate = os.path.realpath(candidate) if candidate else ''
     elif file_id and file_id == os.path.basename(file_id):
         candidate = os.path.realpath(os.path.join(UPLOAD_DIR, file_id))
     else:
@@ -358,6 +378,9 @@ def account_file_history():
     selected = (STATE.get('pending_accounts') if STATE.get('take_pending')
                 else STATE.get('accounts'))
     selected = os.path.realpath(selected) if selected else ''
+    if (LOCAL_FILE_ACCESS and selected and os.path.isfile(selected)
+            and selected not in paths):
+        paths.append(selected)
     files = []
     for path in paths:
         if not _persistent_account_path(path) or not os.path.isfile(path):
@@ -368,11 +391,13 @@ def account_file_history():
             continue
         stored_name = os.path.basename(path)
         display_name = re.sub(r'^\d{9,}-', '', stored_name) or stored_name
-        files.append({'id': _account_file_id(path), 'name': display_name,
+        file_id = _account_file_id(path)
+        files.append({'id': file_id, 'name': display_name,
                       'stored_name': stored_name, 'size': stat.st_size,
                       'uploaded_at': time.strftime('%Y-%m-%d %H:%M:%S',
                                                    time.localtime(stat.st_mtime)),
-                      'selected': path == selected})
+                      'selected': path == selected,
+                      'deletable': file_id not in ('__default__', '__local__')})
     files.sort(key=lambda row: row['uploaded_at'], reverse=True)
     return {'files': files, 'selected': _account_file_id(selected),
             'running': is_running()}
@@ -391,6 +416,27 @@ def select_account_file(file_id):
     _remember_accounts(path)
     info = dict(analyse_accounts(path, wait=False))
     info.update(selected=True, file_id=_account_file_id(path))
+    return info
+
+
+def select_local_account_path(path):
+    """本地 Windows 模式直接引用 txt，不上传、不复制。"""
+    if not LOCAL_FILE_ACCESS:
+        return {'error': '只有 127.0.0.1 本地启动模式支持直接读取路径'}
+    if is_running():
+        return {'error': '任务运行中，请停止后再切换账号文件'}
+    raw = os.path.expandvars(os.path.expanduser(str(path or '').strip().strip('"')))
+    real = os.path.realpath(raw) if raw else ''
+    if not real or os.path.splitext(real)[1].lower() != '.txt':
+        return {'error': '请输入本机 .txt 账号文件的完整路径'}
+    if not os.path.isfile(real):
+        return {'error': f'本地文件不存在: {real}'}
+    STATE['accounts'] = real
+    STATE['pending_accounts'] = None
+    STATE['take_pending'] = False
+    _remember_accounts(real)
+    info = dict(analyse_accounts(real, wait=False))
+    info.update(selected=True, file_id='__local__', local_path=True)
     return info
 
 
@@ -590,7 +636,9 @@ def is_running():
 
 
 def _pid_start_token(pid):
-    """Linux PID identity token; prevents killing an unrelated reused PID."""
+    """PID identity token; prevents killing an unrelated reused PID."""
+    if IS_WINDOWS:
+        return windows_pid_start_token(pid)
     try:
         raw = open(f'/proc/{int(pid)}/stat', encoding='utf-8').read()
         return raw.rsplit(') ', 1)[1].split()[19]
@@ -599,6 +647,10 @@ def _pid_start_token(pid):
 
 
 def _group_alive(pgid):
+    if IS_WINDOWS:
+        # On Windows the persisted group identifier is the root PID.  psutil
+        # provides restart-safe process inspection where killpg is unavailable.
+        return windows_process_alive(pgid)
     try:
         os.killpg(int(pgid), 0)
     except (OSError, ValueError):
@@ -731,7 +783,9 @@ def _process_cpu_seconds(pid):
 
 
 def _process_group_cpu_seconds(pgid):
-    """Sum CPU time for every live member of a Linux process group."""
+    """Sum CPU time for every live member of the task process tree/group."""
+    if IS_WINDOWS:
+        return windows_process_tree_cpu_seconds(pgid)
     if not os.path.isdir('/proc'):
         return None
     ticks = float(os.sysconf('SC_CLK_TCK'))
@@ -1654,7 +1708,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     try:
         proc = subprocess.Popen(
             cmd, cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=True)
+            env=utf8_child_environment(), **task_popen_kwargs(windows=IS_WINDOWS))
     finally:
         # Popen duplicates the descriptor for the child.  Keeping the parent
         # TextIOWrapper alive leaks one run.log handle per start (and is most
@@ -1663,12 +1717,16 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     STATE.update(proc=proc, accounts=accounts, threads=threads, limit=limit,
                  total=total, processes=processes, started=time.time(),
                  pending_accounts=None)
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
+    if IS_WINDOWS:
         pgid = proc.pid
+    else:
+        try:
+            pgid = os.getpgid(proc.pid)
+        except OSError:
+            pgid = proc.pid
     _write_task_record({
         'pid': proc.pid, 'pgid': pgid, 'pid_start': _pid_start_token(proc.pid),
+        'platform': sys.platform,
         'accounts': accounts, 'threads': threads, 'limit': limit, 'total': total,
         'processes': processes, 'started': STATE['started'],
         'started_at': STATE['started_at'], 'run_out': STATE['run_out'],
@@ -1770,6 +1828,20 @@ def stop_job():
     if not record:
         return {'error': '没有正在跑的任务'}
     pid, pgid = int(record['pid']), int(record['pgid'])
+    if IS_WINDOWS:
+        forced, stopped = stop_windows_process_tree(pid, timeout=2.0)
+        proc = STATE.get('proc')
+        if proc is not None:
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+        if stopped:
+            _clear_task_record()
+            STATE['proc'] = None
+        _LIVE_CACHE.update(at=0.0, data=None)
+        return {'ok': stopped, 'pid': pid, 'pgid': pgid, 'forced': forced,
+                **({} if stopped else {'error': 'Windows 任务进程树仍未退出'})}
     try:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
@@ -1906,6 +1978,25 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, value):
         self._send(json.dumps(value, ensure_ascii=False).encode('utf-8'))
 
+    def _local_file_request_allowed(self):
+        """Only the loopback UI may ask the service to read a machine path."""
+        if not LOCAL_FILE_ACCESS:
+            return False
+        client = str((getattr(self, 'client_address', None) or ('',))[0])
+        host = (self.headers.get('Host') or '').strip()
+        try:
+            client_loopback = ipaddress.ip_address(client).is_loopback
+        except ValueError:
+            client_loopback = False
+        try:
+            from urllib.parse import urlsplit
+            host_name = urlsplit('//' + host).hostname or ''
+            host_loopback = (host_name == 'localhost'
+                             or ipaddress.ip_address(host_name).is_loopback)
+        except ValueError:
+            host_loopback = False
+        return client_loopback and host_loopback
+
     def do_GET(self):
         try:
             return self._do_get()
@@ -1995,6 +2086,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(analyse_accounts(target, wait=False))
         if self.path.startswith('/api/account-files'):
             return self._json(account_file_history())
+        if self.path.startswith('/api/local-file-capability'):
+            return self._json({'enabled': self._local_file_request_allowed()})
         if self.path.startswith('/api/state'):
             return self._json({'running': is_running(),
                                'accounts': STATE['accounts'],
@@ -2479,6 +2572,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(delete_task_history(payload.get('id')))
         if self.path.startswith('/api/select-account-file'):
             return self._json(select_account_file(payload.get('id')))
+        if self.path.startswith('/api/select-local-file'):
+            if not self._local_file_request_allowed():
+                return self._json({'error': '本地路径功能仅允许从 127.0.0.1 页面使用'})
+            return self._json(select_local_account_path(payload.get('path')))
         if self.path.startswith('/api/start'):
             with _LOCK:
                 result = start_job(payload.get('accounts') or STATE['accounts'],
@@ -2794,6 +2891,11 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
             <option value="">选择服务器历史文件</option>
           </select>
           <button class="btn ghost" id="manageAccountFiles" type="button">管理历史</button>
+        </div>
+        <div id="localFileRow" class="account-history" style="display:none;margin-top:8px">
+          <input type="text" id="localFilePath"
+            placeholder="D:\\data\\accounts.txt（直接读取，不上传）">
+          <button class="btn ghost" id="useLocalFile" type="button">直接读取</button>
         </div>
         <div class="drop" id="drop">点击或拖入 .txt / .zip（支持断点续传）</div>
         <input type="file" id="file" accept=".txt,.zip" style="display:none">
@@ -3349,9 +3451,10 @@ function syncHistorySelection(){
 
 function renderHistoryManager(){
   const rows = accountHistoryFiles.map(file => {
-    const system = file.id === '__default__';
+    const system = file.deletable === false;
     const mb = (Number(file.size||0)/1048576).toFixed(1);
-    const state = system ? '系统默认，不可删除' : (file.selected ? '当前使用' : '');
+    const state = file.id === '__local__' ? '本地直读，不复制'
+      : (system ? '系统默认，不可删除' : (file.selected ? '当前使用' : ''));
     return `<label class="history-item">
       <input class="history-check" type="checkbox" value="${esc(file.id)}" ${system?'disabled':''}>
       <span><span class="name" title="${esc(file.name)}">${esc(file.name)}</span>
@@ -3391,6 +3494,31 @@ async function loadAccountHistory(){
     if($('historyModal').classList.contains('show')) renderHistoryManager();
   }catch(e){}
 }
+
+async function loadLocalFileCapability(){
+  try{
+    const data = await (await fetch('/api/local-file-capability?t='+Date.now())).json();
+    $('localFileRow').style.display = data.enabled ? 'flex' : 'none';
+    if(data.enabled){
+      $('drop').textContent = '上传到本地缓存（也可在上方直接读取本机 .txt）';
+    }
+  }catch(e){}
+}
+
+$('useLocalFile').addEventListener('click', async () => {
+  const path = $('localFilePath').value.trim();
+  if(!path){ $('accInfo').textContent='请先输入本机 .txt 的完整路径'; return; }
+  const result = await post('/api/select-local-file', {path});
+  if(result.error){
+    $('accInfo').textContent=result.error; $('accInfo').style.color='var(--red)'; return;
+  }
+  shownAccounts = result.path || path;
+  renderAccounts(result);
+  $('accInfo').style.color='var(--green)';
+  $('hint').textContent='已直接使用本地文件，未上传、未复制';
+  $('hint').style.color='var(--green)';
+  await loadAccountHistory();
+});
 
 $('accountHistory').addEventListener('change', async e => {
   const id = e.target.value;
@@ -4152,7 +4280,8 @@ async function loadAccounts(path){
   const a = await (await fetch('/api/accounts?t='+Date.now()+q)).json();
   renderAccounts(a);
 }
-restoreTaskSettings(); loadAccounts(); loadAccountHistory(); tick(); setInterval(tick, 1000);
+restoreTaskSettings(); loadAccounts(); loadAccountHistory(); loadLocalFileCapability();
+tick(); setInterval(tick, 1000);
 </script></body></html>"""
 PAGE = PAGE.replace('__APP_VERSION__', APP_VERSION)
 
