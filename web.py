@@ -48,7 +48,7 @@ TASK_STATE = os.path.join(HERE, 'data', 'task-process.json')
 TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-simple')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.11.29.14'
+APP_VERSION = '2026.11.30.1'
 LOCAL_FILE_ACCESS = os.environ.get('GSA_LOCAL_FILE_ACCESS', '').strip().lower() in (
     '1', 'true', 'yes', 'on')
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)

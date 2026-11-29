@@ -259,6 +259,23 @@ class ByteResultLedger:
     MAX_RESULT_BYTES = 128 * 1024
     MAX_DETAIL_BYTES = 16 * 1024
 
+    @classmethod
+    def open_existing(cls, path, *, jsonl_path):
+        """Open a byte ledger using its immutable stored manifest."""
+        resolved = Path(path).resolve()
+        probe = sqlite3.connect(resolved.as_uri() + '?mode=ro', uri=True, timeout=1)
+        try:
+            row = probe.execute(
+                "SELECT value FROM byte_meta WHERE key='manifest'").fetchone()
+            if row is None:
+                raise LedgerIdentityError('byte ledger manifest is missing')
+            manifest = json.loads(row[0])
+        except sqlite3.DatabaseError as exc:
+            raise LedgerCorruptionError('invalid byte ledger metadata') from exc
+        finally:
+            probe.close()
+        return cls(resolved, jsonl_path=jsonl_path, manifest=manifest)
+
     def __init__(self, path, *, jsonl_path, manifest, fault_hook=None):
         import portalocker
         self.path = os.path.normcase(str(Path(path).resolve()))
@@ -703,6 +720,113 @@ class ByteResultLedger:
                     'SELECT line_start,next_start,kind,payload FROM byte_terminal ORDER BY line_start'):
                 yield dict(line_start_offset=offset, next_line_start=end, kind=kind,
                            result=json.loads(payload) if payload else None)
+        finally:
+            reader.close()
+
+    def page(self, status='all', query='', limit=60, skip=0):
+        """Return one bounded public page without scanning JSONL or the source.
+
+        ``byte_terminal`` is the fact index.  Passwords stay in the private
+        payload used for recovery and are never returned by this UI-facing
+        projection.
+        """
+        limit, skip = int(limit), int(skip)
+        if not 1 <= limit <= 500 or skip < 0:
+            raise ValueError('invalid page bounds')
+        status, query = str(status or 'all'), str(query or '').strip()
+        where, params = ["kind='valid'"], []
+        if status != 'all':
+            where.append('status=?'); params.append(status)
+        if query:
+            where.append('email LIKE ?'); params.append('%' + query + '%')
+        clause = ' AND '.join(where)
+        with self._mutex:
+            total = self._db.execute(
+                f'SELECT COUNT(*) FROM byte_terminal WHERE {clause}', params).fetchone()[0]
+            rows = self._db.execute(
+                f'SELECT line_start,status,email,payload FROM byte_terminal '
+                f'WHERE {clause} ORDER BY line_start DESC LIMIT ? OFFSET ?',
+                (*params, limit, skip)).fetchall()
+        public = []
+        for offset, row_status, email, payload in rows:
+            value = json.loads(payload)
+            value.pop('password', None)
+            value.setdefault('email', email)
+            value.setdefault('status', row_status)
+            value.setdefault('line_start_offset', offset)
+            public.append(value)
+        return {'total': int(total), 'skip': skip, 'limit': limit, 'rows': public}
+
+    @classmethod
+    def page_existing(cls, path, status='all', query='', limit=60, skip=0):
+        """Read a live ledger page without acquiring its single-writer lock."""
+        limit, skip = int(limit), int(skip)
+        if not 1 <= limit <= 500 or skip < 0:
+            raise ValueError('invalid page bounds')
+        status, query = str(status or 'all'), str(query or '').strip()
+        where, params = ["kind='valid'"], []
+        if status != 'all':
+            where.append('status=?'); params.append(status)
+        if query:
+            where.append('email LIKE ?'); params.append('%' + query + '%')
+        clause = ' AND '.join(where)
+        db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro',
+                             uri=True, timeout=1)
+        try:
+            total = db.execute(
+                f'SELECT COUNT(*) FROM byte_terminal WHERE {clause}', params).fetchone()[0]
+            rows = db.execute(
+                f'SELECT line_start,status,email,payload FROM byte_terminal '
+                f'WHERE {clause} ORDER BY line_start DESC LIMIT ? OFFSET ?',
+                (*params, limit, skip)).fetchall()
+        finally:
+            db.close()
+        public = []
+        for offset, row_status, email, payload in rows:
+            value = json.loads(payload)
+            value.pop('password', None)
+            value.setdefault('email', email)
+            value.setdefault('status', row_status)
+            value.setdefault('line_start_offset', offset)
+            public.append(value)
+        return {'total': int(total), 'skip': skip, 'limit': limit, 'rows': public}
+
+    def iter_results(self, status='all'):
+        """Stream bounded public rows from SQLite; never materialize all rows."""
+        status = str(status or 'all')
+        reader = sqlite3.connect(self.path, timeout=1)
+        try:
+            if status == 'all':
+                cursor = reader.execute(
+                    "SELECT payload FROM byte_terminal WHERE kind='valid' ORDER BY line_start")
+            else:
+                cursor = reader.execute(
+                    "SELECT payload FROM byte_terminal WHERE kind='valid' AND status=? "
+                    "ORDER BY line_start", (status,))
+            for (payload,) in cursor:
+                value = json.loads(payload)
+                value.pop('password', None)
+                yield value
+        finally:
+            reader.close()
+
+    @classmethod
+    def iter_results_existing(cls, path, status='all'):
+        """Stream a live ledger projection through a separate read-only cursor."""
+        status = str(status or 'all')
+        reader = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro',
+                                 uri=True, timeout=1)
+        try:
+            if status == 'all':
+                cursor = reader.execute(
+                    "SELECT payload FROM byte_terminal WHERE kind='valid' ORDER BY line_start")
+            else:
+                cursor = reader.execute(
+                    "SELECT payload FROM byte_terminal WHERE kind='valid' AND status=? "
+                    "ORDER BY line_start", (status,))
+            for (payload,) in cursor:
+                value = json.loads(payload); value.pop('password', None)
+                yield value
         finally:
             reader.close()
 

@@ -1,7 +1,7 @@
 # ID 校验节点 10GiB 以上账号文件字节分片流式执行方案
 
 > 文档版本：第三轮整合稿
-> 状态：T0/T1 已实现；T2/T3 新增离线组件及本机 F1 证据；生产接入和 T4–T6 待完成
+> 状态：T0–T5 已实现；T6 跨平台验收工具和本机 F1/4-8-12 进程证据已完成；目标 Windows/Linux 的 F2 断电与 10GiB 实机矩阵仍须在对应主机执行
 > 修订日期：2026-11-30（Asia/Shanghai）
 > 项目代码基线：`v2026.11.29.13`，`main`
 > 仓库：<https://github.com/qqwq122825/fastappid3.git>
@@ -17,8 +17,8 @@
 - 保留 `LocalResultLedger` 的旧稠密 ID 接口，双向拒绝混用 ledger schema，不自动迁移既有任务。
 - 离线 F1 测试使用本机独立子进程 `os._exit(73)`，覆盖 process/power_loss 两档的追加前、半写、追加后、flush 后、SQLite begin 前、commit 前/后，以及 power_loss 的 fsync 后。另测 ENOSPC/EIO/EACCES/EROFS、真实 fsync 报错、SQLite 锁冲突/提交返回不确定、两个写入者、短文件/校验破坏、旧 checkpoint 和空片/prefix 完成事件。**这不是系统崩溃或断电测试，不是 F2 验收。**
 - 本轮全量测试：340 passed, 37 subtests passed（最终证据见既有事务目录 VERIFICATION.txt）。
-- **首个未完成步骤**：将退休窗口、派发前排空预留和有界批次真正接入 simple.py 的输入/重试/结果所有权；再完成 T4 的固定计划与 full/prefix 执行、严格 limit 恢复，以及 T5 页面/容量控制。当前 web/run_mp/simple 仍走旧索引路线，尚不能宣称普通大文件无需扫描即发网络请求。
-- 后续必须在真实 Windows/Linux 节点复验锁、源文件不可变约束和 F1；F2、1GiB/10GiB 端到端、容量及页面 SLO 仍待验收。不得把本轮离线组件测试写成 T2/T3/T4 全链路或 T6 完成。
+- **下一项目标机工作**：在 Windows/Linux 上运行 ZIP 内 T6 工具，补齐 10GiB、F2 断电、容量和页面 SLO 报告；随后再把同一运行时适配到现有 Apple 业务处理器。旧 web/run_mp/simple 的网络入口仍保持现状，不能把离线确定性处理器的吞吐写成真实业务吞吐。
+- 后续必须在真实 Windows/Linux 节点复验锁、源文件不可变约束和 F1/F2。不得把 macOS 离线证据写成目标 Windows/Linux 已通过断电或 10GiB 实机验收。
 
 ## 0. 方案结论与适用范围
 
@@ -399,13 +399,31 @@ reader_offset、队列深度等瞬态数据可以另报实时快照，不能因�
 
 精确分配业务并发，保持逻辑结果所有权，完成 limit 序号／选择终点恢复、空片和非 EOF 完成。旧行索引路由作为 feature flag 回退；已有任务恢复不跨逻辑计划迁移。
 
+实施记录（2026-11-30）：新增 `ByteShardRuntime`。full 使用固定互斥字节片，
+prefix 使用单一源顺序所有者并严格选择前 N 个有效账号；恢复从 ledger 的连续
+安全水位开始，已提交乱序终态不重复执行。业务处理器以回调注入，现有 Apple
+网络策略尚未因此改变。
+
 ### T5 接入页面与容量控制
 
 实现守恒快照、recovering、读取／业务／提交三类状态、有界最近结果、分页、容量预检与 paused_capacity 恢复。页面轮询不扫描大文件。
 
+实施记录（2026-11-30）：执行器同时限制退休记录/字节、结果记录/字节和提交
+批次；启动和提交前执行磁盘 reserve/quota 检查。`ByteResultLedger.page_existing`
+与 `iter_results_existing` 使用独立只读 SQLite 游标，运行中分页/导出不抢占
+单写入锁、不读取 JSONL、不扫描源文件。状态快照分开报告运行中桶和持久事实。
+
 ### T6 完成实机验收并切换默认
 
 完成 Windows/Linux 正确性、F1/F2、目标盘容量与 4/8/12 进程基准。普通大文件默认新路由，可信索引保留快速路径。新任务可通过 feature flag 回退；在途任务先安全停止，再按原计划恢复，不混用两种 checkpoint。
+
+实施记录（2026-11-30）：`tools/t6_byte_acceptance.py` 和
+`run-t6-byte.bat` 已把新字节路由作为该验收入口的唯一默认路径。macOS 本机
+100,000 条确定性输入在固定总并发 96 下，4/8/12 进程均精确提交 100,000 条，
+耗时分别 2.234/1.748/1.348 秒，读取放大 1.045794/1.108040/1.113181；prefix
+1,000 条只启动一个逻辑所有者并精确提交 1,000 条。该证据不冒充 Windows/Linux
+10GiB、真实网络吞吐或 F2 断电证据；跨平台工具已进入 ZIP，目标机报告才是最终
+切换依据。
 
 开发顺序为 T0→T1→T2/T3→T4→T5→T6。T1、T3 未通过前不优先迁移 C# 或追求进程数峰值。回退指切换新任务路由，不代表旧执行器已能直接读取新 ledger schema。
 
