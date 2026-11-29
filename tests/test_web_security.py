@@ -208,7 +208,7 @@ class ConsoleRequestTests(unittest.TestCase):
         handler.headers.replace_header('Content-Type', 'application/octet-stream')
         handler.rfile = Mock()
         response = handler._do_post()
-        self.assertIn('8GB', response['error'])
+        self.assertIn('40GB', response['error'])
         handler.rfile.read.assert_not_called()
         self.assertTrue(handler.close_connection)
 
@@ -302,7 +302,7 @@ class ConsoleRequestTests(unittest.TestCase):
             self.assertEqual(3, state['device_registered'])
             self.assertEqual(3, state['device_ready'])
             self.assertEqual(3, state['device_total'])
-            self.assertEqual('2026.11.29.5', state['version'])
+            self.assertEqual('2026.11.29.6', state['version'])
 
     def test_linux_process_group_cpu_sums_parent_and_children(self):
         parent = '1 (parent) S 0 77 0 0 0 0 0 0 0 0 200 100 0 0 0 0 0 0 0 0\n'
@@ -345,6 +345,51 @@ class ConsoleRequestTests(unittest.TestCase):
         self.assertTrue(response.get('need_login'))
         handler._upload_stream.assert_not_called()
         self.assertTrue(handler.close_connection)
+
+    def test_resumable_upload_init_calls_dedicated_store(self):
+        handler = make_handler('/api/upload/init',
+                               {'name': 'large.zip', 'size': 30 * 1024**3,
+                                'resume_id': 'abc'}, cookie=self.cookie())
+        expected = {'id': 'f' * 32, 'phase': 'uploading', 'received': 0}
+        with patch.object(web, 'create_session', return_value=expected) as create:
+            result = handler._do_post()
+        self.assertEqual(expected, result)
+        create.assert_called_once_with(web.UPLOAD_DIR, 'large.zip', 30 * 1024**3, 'abc')
+
+    def test_resumable_chunk_streams_request_body_to_store(self):
+        upload_id = 'f' * 32
+        raw = b'chunk'
+        handler = make_handler(f'/api/upload/chunk?id={upload_id}&offset=64',
+                               cookie=self.cookie(), raw=raw)
+        handler.headers.replace_header('Content-Type', 'application/octet-stream')
+        expected = {'id': upload_id, 'received': 69, 'phase': 'uploading'}
+        with patch.object(web, 'append_session', return_value=expected) as append:
+            result = handler._do_post()
+        self.assertEqual(expected, result)
+        append.assert_called_once_with(handler.rfile, web.UPLOAD_DIR, upload_id,
+                                       64, len(raw))
+
+    def test_upload_finish_starts_one_background_processor(self):
+        upload_id = 'e' * 32
+        handler = make_handler('/api/upload/finish', {'id': upload_id},
+                               cookie=self.cookie())
+        status = {'id': upload_id, 'phase': 'queued'}
+        with patch.object(web, 'claim_finalize', return_value=(True, status)), \
+             patch.object(web, '_ensure_upload_worker') as ensure:
+            result = handler._do_post()
+        self.assertEqual(status, result)
+        ensure.assert_called_once_with(upload_id)
+
+    def test_upload_status_restarts_interrupted_background_processor(self):
+        upload_id = 'd' * 32
+        handler = make_handler(f'/api/upload-status?id={upload_id}',
+                               cookie=self.cookie())
+        status = {'id': upload_id, 'phase': 'analyzing', 'processed': 100}
+        with patch.object(web, 'session_status', return_value=status), \
+             patch.object(web, '_ensure_upload_worker') as ensure:
+            result = handler._do_get()
+        self.assertEqual(status, result)
+        ensure.assert_called_once_with(upload_id)
 
     def test_raw_upload_streams_to_disk_and_strips_utf8_bom(self):
         class TrackingBytesIO(io.BytesIO):

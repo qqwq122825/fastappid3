@@ -25,8 +25,11 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from upload_store import (MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES, UploadError,
-                          save_text, stream_text)
+from upload_store import (MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_PART_BYTES,
+                          UploadError, append_session, claim_finalize,
+                          create_session, finalize_session, save_text,
+                          session_record, session_status, stream_text,
+                          update_session)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIVE = os.path.join(HERE, 'data', 'live.json')
@@ -37,7 +40,7 @@ TASK_STATE = os.path.join(HERE, 'data', 'task-process.json')
 TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-simple')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.11.29.5'
+APP_VERSION = '2026.11.29.6'
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
 MAX_JSON_BYTES = 64 * 1024 * 1024
 
@@ -462,7 +465,7 @@ def _cookie_token():
 
 
 # ---------------------------------------------------------------- 账号解析
-def analyse_accounts(path):
+def analyse_accounts(path, progress=None):
     import collections
     if not path or not os.path.exists(path):
         return {'error': f'文件不存在: {path}', 'path': path}
@@ -475,6 +478,7 @@ def analyse_accounts(path):
     domains, lengths = collections.Counter(), collections.Counter()
     total = bad = pw_eq = 0
     samples = []
+    size = os.path.getsize(path)
     with open(path, encoding='utf-8', errors='replace') as handle:
         for line in handle:
             line = line.strip()
@@ -492,13 +496,20 @@ def analyse_accounts(path):
             lengths[len(password)] += 1
             if len(samples) < 3:
                 samples.append(account)
+            if progress and total % 100000 == 0:
+                try:
+                    progress(min(size, handle.buffer.tell()), size)
+                except (AttributeError, OSError):
+                    pass
+    if progress:
+        progress(size, size)
     data = {
         'path': path, 'name': os.path.basename(path), 'total': total,
         'unique_domains': len(domains), 'top_domains': domains.most_common(6),
         'format_error': bad, 'password_equals_account': pw_eq,
         'password_equals_ratio': round(pw_eq / total * 100, 1) if total else 0,
         'length_top': lengths.most_common(5), 'samples': samples,
-        'size': os.path.getsize(path),
+        'size': size,
     }
     _ACCOUNT_CACHE.update(path=path, mtime=mtime, data=data)
     return data
@@ -1669,6 +1680,73 @@ def stop_job():
             **({} if stopped else {'error': '任务进程组仍未退出'})}
 
 
+# ----------------------------------------------------------- upload finalize
+_UPLOAD_WORKERS = set()
+_UPLOAD_WORKERS_LOCK = threading.Lock()
+
+
+def _finish_uploaded_path(path, progress=None):
+    """Select a completed upload, analyse it, and return account metadata."""
+    with _LOCK:
+        if is_running():
+            STATE['pending_accounts'] = path
+            STATE['take_pending'] = True
+        else:
+            STATE['accounts'] = path
+            STATE['pending_accounts'] = None
+            STATE['take_pending'] = False
+        _remember_accounts(path)
+        _ACCOUNT_CACHE.clear()
+    info = analyse_accounts(path, progress=progress)
+    info['uploaded'] = True
+    return info
+
+
+def _process_upload_session(upload_id):
+    """Background finalize/extract/analyse worker for a resumable upload."""
+    try:
+        current = session_record(UPLOAD_DIR, upload_id)
+        path = str(current.get('final_path') or '')
+        if not path or not os.path.exists(path):
+            path = finalize_session(UPLOAD_DIR, upload_id)
+            update_session(UPLOAD_DIR, upload_id, final_path=path)
+        size = os.path.getsize(path)
+        update_session(UPLOAD_DIR, upload_id, phase='analyzing', processed=0,
+                       process_total=size, message='正在分析账号文件')
+
+        def progress(done, total):
+            update_session(UPLOAD_DIR, upload_id, phase='analyzing',
+                           processed=done, process_total=total,
+                           message='正在分析账号文件')
+
+        result = _finish_uploaded_path(path, progress=progress)
+        update_session(UPLOAD_DIR, upload_id, phase='done', processed=size,
+                       process_total=size, message='处理完成', result=result,
+                       error='')
+    except Exception as exc:                                      # noqa: BLE001
+        message = str(exc) if isinstance(exc, UploadError) \
+            else f'{type(exc).__name__}: {exc}'
+        try:
+            update_session(UPLOAD_DIR, upload_id, phase='error', error=message,
+                           message='处理失败')
+        except UploadError:
+            pass
+    finally:
+        with _UPLOAD_WORKERS_LOCK:
+            _UPLOAD_WORKERS.discard(upload_id)
+
+
+def _ensure_upload_worker(upload_id):
+    """Start at most one processor per session; restart survives web reloads."""
+    with _UPLOAD_WORKERS_LOCK:
+        if upload_id in _UPLOAD_WORKERS:
+            return False
+        _UPLOAD_WORKERS.add(upload_id)
+    threading.Thread(target=_process_upload_session, args=(upload_id,),
+                     daemon=True).start()
+    return True
+
+
 # ---------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -1721,6 +1799,20 @@ class Handler(BaseHTTPRequestHandler):
     def _do_get(self):
         if self.path.startswith('/api/') and not self._authorized():
             return self._json({'error': '请先输入密码', 'need_login': True})
+        if self.path.startswith('/api/upload-status'):
+            from urllib.parse import urlparse, parse_qs
+            query = parse_qs(urlparse(self.path).query)
+            upload_id = (query.get('id') or [''])[0]
+            try:
+                status = session_status(UPLOAD_DIR, upload_id)
+                # Polling also revives processing after a web-service restart;
+                # the in-memory worker registry is deliberately not durable.
+                if status.get('phase') in ('queued', 'validating', 'extracting',
+                                           'analyzing'):
+                    _ensure_upload_worker(upload_id)
+                return self._json(status)
+            except UploadError as exc:
+                return self._json({'error': str(exc)})
         if self.path.startswith('/api/task-history'):
             from urllib.parse import urlparse, parse_qs
             q = parse_qs(urlparse(self.path).query)
@@ -2050,6 +2142,25 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self._json({'error': 'Content-Length 必须是非负整数'})
         content_type = (self.headers.get('Content-Type') or '').lower()
+        is_upload_chunk = (self.path.startswith('/api/upload/chunk') and
+                           'application/octet-stream' in content_type)
+        if is_upload_chunk:
+            if not self._authorized():
+                self.close_connection = True
+                return self._json({'error': '请先输入密码', 'need_login': True})
+            if length <= 0 or length > UPLOAD_PART_BYTES:
+                self.close_connection = True
+                return self._json({'error': '上传分片大小无效'})
+            from urllib.parse import urlparse, parse_qs
+            query = parse_qs(urlparse(self.path).query)
+            try:
+                result = append_session(
+                    self.rfile, UPLOAD_DIR, (query.get('id') or [''])[0],
+                    int((query.get('offset') or ['-1'])[0]), length)
+            except (UploadError, ValueError) as exc:
+                self.close_connection = True
+                return self._json({'error': str(exc)})
+            return self._json(result)
         is_stream_upload = (self.path.startswith('/api/upload') and
                             'application/octet-stream' in content_type)
         if is_stream_upload:
@@ -2119,6 +2230,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self._authorized():
             return self._json({'error': '请先输入密码', 'need_login': True})
+        if self.path.startswith('/api/upload/init'):
+            try:
+                return self._json(create_session(
+                    UPLOAD_DIR, payload.get('name'), payload.get('size'),
+                    payload.get('resume_id') or ''))
+            except (UploadError, TypeError, ValueError) as exc:
+                return self._json({'error': str(exc)})
+        if self.path.startswith('/api/upload/finish'):
+            try:
+                claimed, status = claim_finalize(UPLOAD_DIR, payload.get('id'))
+            except UploadError as exc:
+                return self._json({'error': str(exc)})
+            if status.get('phase') not in ('done', 'error'):
+                _ensure_upload_worker(payload.get('id'))
+            return self._json(status)
         if self.path.startswith('/api/upload'):
             return self._json(self._upload(payload))
         if self.path.startswith('/api/delete-account-files'):
@@ -2180,20 +2306,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._finish_uploaded_path(path)
 
     def _finish_uploaded_path(self, path):
-        """Select a completed upload and return its streaming analysis."""
-        # 空闲时立即选中新上传文件；运行中则只缓存为下一轮，绝不改变当前任务输入。
-        if is_running():
-            STATE['pending_accounts'] = path
-            STATE['take_pending'] = True
-        else:
-            STATE['accounts'] = path
-            STATE['pending_accounts'] = None
-            STATE['take_pending'] = False
-        _remember_accounts(path)
-        _ACCOUNT_CACHE.clear()
-        info = analyse_accounts(path)
-        info['uploaded'] = True
-        return info
+        """Compatibility wrapper for legacy direct uploads."""
+        return _finish_uploaded_path(path)
 
     def log_message(self, *args):
         pass
@@ -2457,8 +2571,8 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
           </select>
           <button class="btn ghost" id="manageAccountFiles" type="button">管理历史</button>
         </div>
-        <div class="drop" id="drop">点击或拖入 .txt（账号----密码）</div>
-        <input type="file" id="file" accept=".txt,.csv" style="display:none">
+        <div class="drop" id="drop">点击或拖入 .txt / .zip（支持断点续传）</div>
+        <input type="file" id="file" accept=".txt,.zip" style="display:none">
         <div class="hint" id="accInfo"></div>
         <div class="upload-prog" id="uploadProgress">
           <div class="track"><i id="uploadBar"></i></div>
@@ -2806,8 +2920,9 @@ $('saveApi').onclick = saveApiFn;
 loadApi();
 
 /* ---- 上传 ---- */
-const MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 40 * 1024 * 1024 * 1024;
 const MAX_UPLOAD_GB = MAX_UPLOAD_BYTES / 1024 / 1024 / 1024;
+const UPLOAD_PART_BYTES = 64 * 1024 * 1024;
 const fileInput = $('file');
 $('drop').onclick = () => {
   // 先清空，否则重复选同一个文件时浏览器不会再触发 change。
@@ -2847,40 +2962,70 @@ async function upload(file){
   bar.style.width = '0%';
   percentLabel.textContent = '0%';
   detail.textContent = `0 / ${(file.size/1073741824).toFixed(2)} GB`;
-  status.textContent = `正在上传 ${file.name}…`;
+  status.textContent = `正在建立上传会话 ${file.name}…`;
   status.style.color = 'var(--dim)';
   try{
     const started = performance.now();
-    const response = await new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/upload?name='+encodeURIComponent(file.name));
-      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-      xhr.timeout = 6 * 60 * 60 * 1000;
-      xhr.upload.onprogress = event => {
-        if(!event.lengthComputable) return;
-        const pct = Math.min(100, event.loaded / event.total * 100);
-        const seconds = Math.max(.001, (performance.now()-started)/1000);
-        const speed = event.loaded / 1048576 / seconds;
-        const eta = speed > 0 ? Math.max(0, (event.total-event.loaded)/1048576/speed) : 0;
-        bar.style.width = `${pct.toFixed(1)}%`;
-        percentLabel.textContent = `${pct.toFixed(1)}%`;
-        detail.textContent = `${(event.loaded/1073741824).toFixed(2)} / ${(event.total/1073741824).toFixed(2)} GB · ${speed.toFixed(1)} MB/s · 剩 ${Math.ceil(eta)} 秒`;
-        status.textContent = pct >= 100
-          ? `上传完成，正在分析账号文件…`
-          : `正在上传 ${file.name}…`;
-      };
-      xhr.onload = () => resolve({ok:xhr.status>=200&&xhr.status<300,
-                                  status:xhr.status, text:xhr.responseText});
-      xhr.onerror = () => reject(new Error('网络中断，请重试'));
-      xhr.ontimeout = () => reject(new Error('上传超过 6 小时，请检查网络后重试'));
-      xhr.onabort = () => reject(new Error('上传已取消'));
-      xhr.send(file);
-    });
-    const text = response.text;
-    let res;
-    try{ res = JSON.parse(text); }
-    catch(e){ throw new Error(`服务返回 HTTP ${response.status}：${text.slice(0,120)}`); }
-    if(!response.ok || res.error) throw new Error(res.error || `HTTP ${response.status}`);
+    const resumeKey = `gsa-upload:${file.name}:${file.size}:${file.lastModified}`;
+    let resumeId = '';
+    try{ resumeId = localStorage.getItem(resumeKey) || ''; }catch(e){}
+    const initResponse = await fetch('/api/upload/init',{
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:file.name,size:file.size,resume_id:resumeId})});
+    const session = await initResponse.json();
+    if(!initResponse.ok || session.error) throw new Error(session.error || `HTTP ${initResponse.status}`);
+    try{ localStorage.setItem(resumeKey, session.id); }catch(e){}
+
+    let offset = Number(session.received || 0);
+    while(offset < file.size){
+      const end = Math.min(file.size, offset + UPLOAD_PART_BYTES);
+      const part = file.slice(offset, end);
+      let lastError = null;
+      for(let attempt=0; attempt<3; attempt++){
+        try{
+          const sent = await uploadPart(session.id, offset, part, loaded => {
+            const overall = offset + loaded;
+            const pct = Math.min(100, overall/file.size*100);
+            const seconds = Math.max(.001,(performance.now()-started)/1000);
+            const speed = overall/1048576/seconds;
+            const eta = speed>0 ? Math.max(0,(file.size-overall)/1048576/speed) : 0;
+            bar.style.width = `${pct.toFixed(1)}%`;
+            percentLabel.textContent = `${pct.toFixed(1)}%`;
+            detail.textContent = `${(overall/1073741824).toFixed(2)} / ${(file.size/1073741824).toFixed(2)} GB · ${speed.toFixed(1)} MB/s · 剩 ${Math.ceil(eta)} 秒`;
+            status.textContent = `正在上传 ${file.name}（可断点续传）…`;
+          });
+          offset = Number(sent.received);
+          lastError = null;
+          break;
+        }catch(e){
+          lastError = e;
+          if(attempt<2) await new Promise(resolve=>setTimeout(resolve,1000*(attempt+1)));
+        }
+      }
+      if(lastError) throw lastError;
+    }
+
+    const finishResponse = await fetch('/api/upload/finish',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({id:session.id})});
+    let state = await finishResponse.json();
+    if(!finishResponse.ok || state.error) throw new Error(state.error || `HTTP ${finishResponse.status}`);
+    while(state.phase !== 'done'){
+      if(state.phase === 'error') throw new Error(state.error || '服务器处理失败');
+      const done = Number(state.processed || 0), total = Number(state.process_total || 0);
+      const pct = total > 0 ? Math.min(100,done/total*100) : 0;
+      bar.style.width = `${pct.toFixed(1)}%`;
+      percentLabel.textContent = `${pct.toFixed(1)}%`;
+      detail.textContent = `${state.message || '服务器处理中'} · ${(done/1073741824).toFixed(2)} / ${(total/1073741824).toFixed(2)} GB`;
+      status.textContent = state.message || '服务器处理中…';
+      await new Promise(resolve=>setTimeout(resolve,1000));
+      const poll = await fetch('/api/upload-status?id='+encodeURIComponent(session.id)+'&t='+Date.now());
+      state = await poll.json();
+      if(!poll.ok || state.error) throw new Error(state.error || `HTTP ${poll.status}`);
+    }
+    const res = state.result;
+    if(!res || res.error) throw new Error((res&&res.error)||'账号分析没有返回结果');
+    try{ localStorage.removeItem(resumeKey); }catch(e){}
     renderAccounts(res);
     await loadAccountHistory();
     progress.classList.add('done');
@@ -2898,6 +3043,28 @@ async function upload(file){
     $('hint').textContent = status.textContent;
     $('hint').style.color = 'var(--red)';
   }
+}
+
+function uploadPart(uploadId, offset, blob, onProgress){
+  return new Promise((resolve,reject)=>{
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST','/api/upload/chunk?id='+encodeURIComponent(uploadId)
+      +'&offset='+encodeURIComponent(offset));
+    xhr.setRequestHeader('Content-Type','application/octet-stream');
+    xhr.timeout = 30 * 60 * 1000;
+    xhr.upload.onprogress = event => { if(event.lengthComputable) onProgress(event.loaded); };
+    xhr.onload = () => {
+      let value;
+      try{ value=JSON.parse(xhr.responseText); }
+      catch(e){ reject(new Error(`分片响应异常：HTTP ${xhr.status}`)); return; }
+      if(xhr.status<200 || xhr.status>=300 || value.error) reject(new Error(value.error||`HTTP ${xhr.status}`));
+      else resolve(value);
+    };
+    xhr.onerror = () => reject(new Error('分片网络中断'));
+    xhr.ontimeout = () => reject(new Error('分片上传超时'));
+    xhr.onabort = () => reject(new Error('分片上传已取消'));
+    xhr.send(blob);
+  });
 }
 
 function renderAccounts(a){
