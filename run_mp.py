@@ -136,7 +136,13 @@ def spawn(args, jobs):
         if args.anisette_workers:
             cmd += ['--anisette-workers', str(args.anisette_workers)]
         log = open(os.path.join(DATA, f'mp-p{job["index"]}.log'), 'w', encoding='utf-8')
-        proc = subprocess.Popen(cmd, cwd=HERE, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=HERE, stdout=log, stderr=subprocess.STDOUT)
+        finally:
+            # The child owns its duplicated stdout descriptor after Popen.
+            # Close the parent wrapper so repeated runs do not leak log FDs.
+            log.close()
         job['proc'] = proc
         procs.append(job)
         print(f'  进程 {job["index"]}: offset={job["offset"]} 条数={job["limit"]} '

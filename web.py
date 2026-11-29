@@ -1651,8 +1651,15 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     log.flush()
     # One task owns one process group.  run_mp.py and every simple.py child
     # inherit it, so Stop can terminate the whole tree with one signal.
-    proc = subprocess.Popen(cmd, cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
-                            start_new_session=True)
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True)
+    finally:
+        # Popen duplicates the descriptor for the child.  Keeping the parent
+        # TextIOWrapper alive leaks one run.log handle per start (and is most
+        # visible in long-lived Web processes and the full test suite).
+        log.close()
     STATE.update(proc=proc, accounts=accounts, threads=threads, limit=limit,
                  total=total, processes=processes, started=time.time(),
                  pending_accounts=None)
