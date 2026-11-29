@@ -393,6 +393,8 @@ def main():
                     help='Per-process JSONL prefix for this task')
     ap.add_argument('--source-index', default='', dest='source_index',
                     help='Published source metadata; avoids a second full count scan')
+    ap.add_argument('--resume', action='store_true',
+                    help='复用同一 result-prefix 的耐久账本继续未完范围')
     ap.add_argument('--slot-base', type=int, default=0, dest='slot_base')
     ap.add_argument('--device-root', default='./data/devices-simple', dest='device_root')
     ap.add_argument('--per-ip', type=int, default=1, dest='per_ip',
@@ -429,12 +431,14 @@ def main():
     if not args.api or '{num}' not in args.api:
         raise SystemExit('没有代理接口：设置 GSA_PROXY_API 环境变量，或写 secrets.json')
     os.makedirs(DATA, exist_ok=True)
-    for pattern in ('live-p*.json', 'mp-p*.jsonl'):
-        for path in glob.glob(os.path.join(DATA, pattern)):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+    if not args.resume:
+        for pattern in ('live-p*.json', 'mp-p*.jsonl',
+                        'mp-p*.jsonl.ledger.sqlite3*'):
+            for path in glob.glob(os.path.join(DATA, pattern)):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
     total = count_accounts(args.accounts, args.source_index)
     jobs = build_jobs(args, total)

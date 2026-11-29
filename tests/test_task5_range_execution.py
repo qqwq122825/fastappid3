@@ -86,7 +86,7 @@ class Task5RangeExecutionTest(unittest.TestCase):
                 self.assertEqual(7, count)
                 self.assertEqual('indexed_range', mode)
                 self.assertEqual(
-                    [(f'user{index:08d}@example.test', f'pw{index:08d}')
+                    [(index, f'user{index:08d}@example.test', f'pw{index:08d}')
                      for index in range(9, 16)], list(rows))
             self.assertIsInstance(reader, IndexedLocalFileSource)
             self.assertGreater(reader.last_read_bytes, 0)

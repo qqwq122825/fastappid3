@@ -783,6 +783,48 @@ _RESULT_QUERY_LOCK = threading.Lock()
 _RESULT_QUERY_CACHE_LIMIT = 4
 
 
+def _ledger_path(result_path):
+    return str(result_path) + '.ledger.sqlite3'
+
+
+def _ledger_result_page(paths, want, query, limit, page):
+    """Page process-owned SQLite ledgers without building global offsets."""
+    from gsanode import LocalResultLedger
+    ledgers = [LocalResultLedger.open_existing(_ledger_path(path))
+               for path in paths]
+    try:
+        counts = [ledger.page(want, query, 0)['total'] for ledger in ledgers]
+        total = sum(counts)
+        pages = max(1, (total + limit - 1) // limit)
+        page = min(max(1, int(page)), pages)
+        skip = (page - 1) * limit
+        rows = []
+        revisions = []
+        for ledger, count in zip(ledgers, counts):
+            snapshot = ledger.page(want, query, 0)
+            revisions.append(snapshot['revision'])
+            if skip >= count:
+                skip -= count
+                continue
+            take = min(limit - len(rows), count - skip)
+            if take > 0:
+                rows.extend(ledger.page(want, query, take, skip)['rows'])
+            skip = 0
+            if len(rows) >= limit:
+                break
+        for row in rows:
+            row.pop('password', None)
+        return {
+            'total': total, 'rows': rows, 'status': want, 'query': query,
+            'revision': '|'.join(revisions), 'incremental': True,
+            'page': page, 'pages': pages, 'has_prev': page > 1,
+            'has_next': page < pages, 'ledger': True,
+        }
+    finally:
+        for ledger in ledgers:
+            ledger.close()
+
+
 def _result_progress(path):
     """增量统计 JSONL，并保留状态分布与最近结果。
 
@@ -1203,7 +1245,12 @@ def delete_task_history(task_id):
     paths = _task_result_sources(task_id)
     meta = _task_history_path(task_id)
     removed = 0
-    for path in paths + ([meta] if meta else []):
+    ledger_artifacts = []
+    for path in paths:
+        ledger_artifacts.extend(
+            [_ledger_path(path), _ledger_path(path) + '-wal',
+             _ledger_path(path) + '-shm'])
+    for path in paths + ledger_artifacts + ([meta] if meta else []):
         try:
             os.remove(path)
             removed += 1
@@ -1987,6 +2034,21 @@ class Handler(BaseHTTPRequestHandler):
                                 completed_live.get('total') is not None))
             scoped = (bool(own and os.path.exists(own)) or bool(cutoff) or
                       live_scoped)
+        eligible_paths = []
+        for path in paths:
+            try:
+                if cutoff and os.path.getmtime(path) < cutoff - 5:
+                    continue
+            except OSError:
+                continue
+            eligible_paths.append(path)
+        paths = eligible_paths
+        if paths and all(os.path.isfile(_ledger_path(path)) for path in paths):
+            response = _ledger_result_page(paths, want, query, limit, page)
+            response.update(scoped=scoped, task_id=task_id)
+            if not scoped:
+                response.update(total=0, rows=[])
+            return response
         # Status-only filters are refreshed every second by the page.  Advance
         # each file's cached byte offset and combine bounded recent deques;
         # never rescan millions of completed rows merely to notice an append.
@@ -2084,6 +2146,20 @@ class Handler(BaseHTTPRequestHandler):
         paths = (_task_result_sources(task_id) if task_id
                  else _result_sources(completed_live))
         cutoff = 0 if task_id else (STATE.get('started_at') or 0)
+        eligible_paths = []
+        for path in paths:
+            try:
+                if cutoff and os.path.getmtime(path) < cutoff - 5:
+                    continue
+            except OSError:
+                continue
+            eligible_paths.append(path)
+        paths = eligible_paths
+        if paths and all(os.path.isfile(_ledger_path(path)) for path in paths):
+            return self._export_ledgers(paths, want, fmt)
+        if sum(os.path.getsize(path) for path in paths) > 64 * 1024 * 1024:
+            return self._json({
+                'error': '旧任务没有耐久索引，已禁用大文件无界导出'})
         rows, seen = [], set()
         for path in paths:
                 try:
@@ -2169,6 +2245,68 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def _export_ledgers(self, paths, want, fmt):
+        """Spool a bounded-memory export from durable result ledgers."""
+        import csv as _csv
+        import shutil as _shutil
+        import tempfile as _tempfile
+        from datetime import datetime, timedelta, timezone
+        from gsanode import LocalResultLedger
+        safe_status = re.sub(r'[^a-zA-Z0-9_-]', '_', want or 'all')[:80]
+        exported_at = datetime.now(timezone(timedelta(hours=8))).strftime(
+            '%Y%m%d-%H%M%S')
+        suffix = '.csv' if fmt == 'csv' else '.txt'
+        descriptor, temp_path = _tempfile.mkstemp(
+            prefix='.export-', suffix=suffix, dir=os.path.join(HERE, 'data'))
+        os.close(descriptor)
+        ledgers = []
+        try:
+            with open(temp_path, 'w', encoding='utf-8', newline='') as output:
+                writer = None
+                fields = ('email', 'status', 'attempts', 'http', 'ec', 'ms',
+                          'slot', 'device_id', 'device_uses', 'device_limit',
+                          'detail', 'retry_reason', 'proxy_changed',
+                          'proxy_change_count', 'proxy_entries', 'retry_ip_ms',
+                          'ip_wait_none')
+                if fmt == 'csv':
+                    writer = _csv.writer(output); writer.writerow(fields)
+                for result_path in paths:
+                    ledger = LocalResultLedger.open_existing(
+                        _ledger_path(result_path))
+                    ledgers.append(ledger)
+                    for row in ledger.iter_rows(want):
+                        if writer is not None:
+                            writer.writerow([
+                                json.dumps(row.get(key), ensure_ascii=False)
+                                if isinstance(row.get(key), (list, dict))
+                                else row.get(key, '') for key in fields])
+                        else:
+                            email = str(row.get('email') or '')
+                            password = str(row.get('password') or '')
+                            if email:
+                                output.write(email + '----' + password + '\n')
+                output.flush(); os.fsync(output.fileno())
+            size = os.path.getsize(temp_path)
+            ctype = ('text/csv; charset=utf-8' if fmt == 'csv'
+                     else 'text/plain; charset=utf-8')
+            kind = 'details' if fmt == 'csv' else 'accounts'
+            name = f'export-{kind}-{safe_status}-{exported_at}{suffix}'
+            self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header(
+                'Content-Disposition', f'attachment; filename="{name}"')
+            self.send_header('Content-Length', str(size))
+            self.end_headers()
+            with open(temp_path, 'rb') as source:
+                _shutil.copyfileobj(source, self.wfile, length=1024 * 1024)
+        finally:
+            for ledger in ledgers:
+                ledger.close()
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
 
     def _authorized(self):
         """只接受名称和值均完整匹配的登录 Cookie。"""

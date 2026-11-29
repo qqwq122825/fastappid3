@@ -22,8 +22,8 @@
 | 本地已有能力 | 原生页面、多进程+同步线程、已有大文件分片上传链；业务/上传测试本次未重新运行 |
 | 本次已确认源码事实 | 页面 analyse_accounts()、父进程 count_accounts() 会扫描；子进程 load_accounts() 全量读取并固定种子洗牌后切片 |
 | 容量语义 | 当前 threads 是每进程线程数；目标 2000 应明确为授权测试的节点总容量上限，不能静默改旧配置解释 |
-| 实现进度 | Task 0～5 ACCEPTED；Task 6 READY；其余 Task NOT_STARTED |
-| 下一步 | 执行 Task 6：本地耐久结果、停止恢复与有界导出；Task 5 范围执行已验收 |
+| 实现进度 | Task 0～6 ACCEPTED；Task 7 READY；其余 Task NOT_STARTED |
+| 下一步 | 执行 Task 7：10GB 本地上传执行联合验收；Task 6 耐久恢复已验收 |
 | 本轮修订源 | /Users/xxx/Documents/并发3/NODE_UPGRADE_PLAN.md |
 | 本轮完善副本 | /Users/xxx/Documents/fast3-device-pool-transaction-PdLPxP/supplemental-node-task-plan-q9mhz69b/MODIFIED_FILE.md |
 
@@ -406,6 +406,8 @@ lease_epoch 每次授权换代单调增加。过期后首次提交的旧批次�
 
 验收：在读取、重试、结果写入/同步、检查点提交之间强杀；恢复后终态 row_id 集合与真值相等，重复执行不重复计数；STOP 在冻结期限内收尾；分页/导出不随源文件构造全量字典；修复日志句柄生命周期有回归。
 
+状态：ACCEPTED。新增 `LocalResultLedger`（SQLite WAL/FULL，`local_result_version=1`、`checkpoint_version=1`）：结果正文先提交事实账本，再刷新兼容 JSONL，最后才释放调度 admission；重启按 row_id 流式跳过已提交记录，JSONL 尾部损坏可从账本有界重建。乱序结果维护 `committed_prefix` 与 out-of-order 数量，源代际/范围不匹配拒绝恢复。分页直接 SQL LIMIT/OFFSET；新任务导出逐行写临时文件并分块发送，不构造完整 rows/set/source 字典；缺少账本的旧任务超过 64MB 明确禁用无界导出。进程 SIGTERM 后从 5,000/10,000 条恢复到精确 10,000 条且无重复。100 万结果基准：6.457 秒提交（154,860 条/秒），首/中/末三页合计 0.226 秒，流式导出 100,000 条超时结果 0.187 秒，峰值 RSS 35,454,976 字节；这些是本地账本基准，不代表业务请求速度。
+
 回滚：旧格式保持可读，新账本/检查点按版本隔离；不恢复旧数据快照丢弃窗口内新结果。
 
 不做：不把最大完成行号或 producer 已读位置当安全检查点，不承诺外部副作用严格只发生一次。
@@ -644,7 +646,7 @@ lease_epoch 每次授权换代单调增加。过期后首次提交的旧批次�
 
 ## 15. 下一步与继续规则
 
-用户已经批准按顺序开始开发。Task 0～5 已通过；下一步只执行 Task 6：本地耐久结果、停止恢复与有界导出；Task 5 已完成多进程索引范围读取与精确总容量；不能跳到 NodeAgent、总控界面或 2000 线程真实请求。
+用户已经批准按顺序开始开发。Task 0～6 已通过；下一步只执行 Task 7：10GB 本地上传执行联合验收；Task 6 已完成耐久账本、强杀恢复、SQL 分页与有界导出；不能跳到 NodeAgent、总控界面或 2000 线程真实请求。
 
 后续继续时先读当前状态、Task 状态和最近验收记录，执行第一个未验收任务。Task 1 只包接口；Task 2 实现单一准备者；Task 3 接入上传/页面/计数复用；Task 5 才替换多进程范围执行；Task 7 形成当前本地版本准入。Task 8 后再连接真实总控；11A/11B 通过后仅运行 11C 的授权合成单片验收，Task 11 ACCEPTED 后才开放一般 managed 准入。
 

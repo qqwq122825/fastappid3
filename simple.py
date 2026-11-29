@@ -412,15 +412,17 @@ def open_account_rows(path, source_index='', offset=0, limit=0):
         reader = IndexedLocalFileSource(prepared)
         available = max(0, reader.total - offset)
         count = available if not limit else min(limit, available)
-        rows = ((record.account, record.password)
+        rows = ((record.row_id, record.account, record.password)
                 for record in reader.iter_range(offset, count))
         return rows, count, reader, 'indexed_range'
     if offset or limit:
         full = load_accounts(path, 0)
-        rows = full[offset:offset + limit] if limit else full[offset:]
+        legacy_rows = full[offset:offset + limit] if limit else full[offset:]
     else:
-        rows = load_accounts(path, 0)
-    return rows, len(rows), None, 'legacy_loaded'
+        legacy_rows = load_accounts(path, 0)
+    rows = ((offset + index, account, password)
+            for index, (account, password) in enumerate(legacy_rows))
+    return rows, len(legacy_rows), None, 'legacy_loaded'
 
 
 def proxy_alive(proxy, timeout=8.0):
@@ -991,7 +993,23 @@ def main():
     os.makedirs(os.path.dirname(args.out) or '.', exist_ok=True)
     rows, row_count, source_reader, source_mode = open_account_rows(
         args.accounts, args.source_index, args.offset, args.limit)
-    startup_device_target = min(max(0, row_count), max(1, args.threads))
+    from gsanode import LocalResultLedger
+    if source_reader is not None:
+        source_identity = str(source_reader.metadata.get('source_sha256') or '')
+    else:
+        stat = os.stat(args.accounts)
+        source_identity = f'{os.path.realpath(args.accounts)}:{stat.st_size}:{stat.st_mtime_ns}'
+    ledger = LocalResultLedger(
+        args.out + '.ledger.sqlite3', source_identity=source_identity,
+        row_start=max(0, int(args.offset)), row_count=row_count)
+    checkpoint = ledger.checkpoint()
+    resumed_done = int(checkpoint['committed'])
+    resumed_status = ledger.status_counts()
+    if resumed_done:
+        ledger.rebuild_jsonl(args.out)
+        rows = ledger.filter_uncommitted(rows)
+    remaining_count = max(0, row_count - resumed_done)
+    startup_device_target = min(remaining_count, max(1, args.threads))
     publish_startup(
         'proxy_fetch', '正在预热代理 IP', total=row_count,
         device_target=startup_device_target)
@@ -1047,9 +1065,10 @@ def main():
     task_queue = DelayedRetryQueue(
         iter(rows), ready_max=8192, max_records=16384,
         max_bytes=64 * 1024 * 1024)
-    active_workers = min(max(0, row_count), max(1, args.threads))
+    active_workers = min(remaining_count, max(1, args.threads))
     missing_devices = max(0, active_workers - loaded_devices)
-    print(f'账号进入共享待领队列 {row_count} 条；启动 {active_workers} 个工作线程；'
+    print(f'账号进入共享待领队列 {remaining_count} 条；'
+          f'已恢复 {resumed_done} 条；启动 {active_workers} 个工作线程；'
           f'缺设备线程自行注册 {0 if args.no_register else missing_devices} 台')
 
     def pending_task_count():
@@ -1061,7 +1080,7 @@ def main():
     sink_lock = threading.Lock()       # 结果落盘不占用状态锁
     info_gate = threading.Lock()       # 全进程只获取一次 anisette 客户端信息
     info_cache = {}
-    sink = open(args.out, 'w', encoding='utf-8')
+    sink = open(args.out, 'a' if resumed_done else 'w', encoding='utf-8')
     result_queue_max = max(256, min(4096, active_workers * 2))
     result_events = queue.Queue(maxsize=result_queue_max)
     result_stop = object()
@@ -1073,7 +1092,8 @@ def main():
     wall_started = time.time()
     proc_cpu_start = time.process_time()
     main_cpu0 = time.thread_time()      # 主线程 CPU（写盘、序列化都在这里）
-    results = {'done': 0, 'cpu': 0.0, 'by_status': {}, 'per_thread_cpu': [],
+    results = {'done': resumed_done, 'cpu': 0.0,
+               'by_status': resumed_status, 'per_thread_cpu': [],
                'per_thread_count': [], 'samples': [], 'ip_fail': 0,
                'latency_hist': {},
                'total': row_count, 'expected': row_count, 'started': started,
@@ -1084,6 +1104,7 @@ def main():
                'threads_created': 0, 'workers_started': 0,
                'accounts_claimed': 0, 'public_header_waiting': 0,
                'public_header_ready': 0, 'public_header_retries': 0}
+    results['checkpoint'] = checkpoint
     stop = threading.Event()
     first_result = threading.Event()
     first_public_header = threading.Event()
@@ -1176,16 +1197,19 @@ def main():
                         closing = True
                         break
                     batch.append(item)
-                with lock:
-                    merge_result_events(results, batch)
-                    if len(results['samples']) > SAMPLE_CAP:
-                        del results['samples'][:-SAMPLE_CAP]
-                # Durability is the release point for scheduler admission.
-                # A blocked/failed sink therefore backpressures new input
-                # instead of allowing an unbounded in-memory result tail.
+                # SQLite is the resumable fact source. JSONL is a compatible
+                # projection and can be rebuilt from the ledger after a torn
+                # write. Admission is released only after both are durable.
+                ledger_state = ledger.commit_batch(
+                    event['ledger_row'] for event in batch)
                 with sink_lock:
                     sink.write('\n'.join(event['line'] for event in batch) + '\n')
                     sink.flush()
+                with lock:
+                    merge_result_events(results, batch)
+                    results['checkpoint'] = ledger_state
+                    if len(results['samples']) > SAMPLE_CAP:
+                        del results['samples'][:-SAMPLE_CAP]
                 task_queue.complete_tickets(
                     event['_scheduler_ticket'] for event in batch)
                 stats_runtime['batches'] += 1
@@ -1328,6 +1352,7 @@ def main():
                 'main_cpu': round(time.thread_time() - main_cpu0, 2),
                 'stats_merge': dict(stats_runtime),
                 'scheduler': task_queue.snapshot(),
+                'checkpoint': dict(results.get('checkpoint') or checkpoint),
                 'result_queue': {
                     'size': result_events.qsize(),
                     'max': result_queue_max,
@@ -1804,7 +1829,7 @@ def main():
                         results['accounts_claimed'] += 1
                     with startup_runtime_lock:
                         startup_runtime['accounts_claimed'] += 1
-                email, password = task
+                source_row_id, email, password = task
                 context = retry_context or {}
                 proxy_entries = list(context.get('proxy_entries') or [])
                 entry = _proxy_host(proxy)
@@ -1874,7 +1899,8 @@ def main():
                                                   + (time.thread_time() - cpu0) * 1000),
                             }
                             task_queue.defer(
-                                (email, password), context, DELAYED_RETRY_SECONDS)
+                                (source_row_id, email, password), context,
+                                DELAYED_RETRY_SECONDS)
                             deferred_retry = True
                         elif kind is not None and attempts > args.retry:
                             retry_reason = why
@@ -1906,7 +1932,8 @@ def main():
                                                   + (time.thread_time() - cpu0) * 1000),
                             }
                             task_queue.defer(
-                                (email, password), context, DELAYED_RETRY_SECONDS)
+                                (source_row_id, email, password), context,
+                                DELAYED_RETRY_SECONDS)
                             deferred_retry = True
                 if deferred_retry:
                     # 不写结果、不增加 done；立即退出当前坏代理会话，
@@ -2014,7 +2041,7 @@ def main():
                                 'device_meta': device_meta,
                             }
                             task_queue.defer(
-                                (email, password), context,
+                                (source_row_id, email, password), context,
                                 DELAYED_RETRY_SECONDS)
                             deferred_retry = True
                         else:
@@ -2030,7 +2057,8 @@ def main():
                                pool.worker_slot_result_metadata(slot))
                 proxy_entries, proxy_changed, proxy_change_count = \
                     proxy_entry_metrics(proxy_entries)
-                row = {'tid': tid, 'slot': slot, 'email': email,
+                row = {'source_row_id': source_row_id,
+                       'tid': tid, 'slot': slot, 'email': email,
                        **device_meta,
                        'device_limit': max(0, int(args.device_max_uses or 0)),
                        'raw_status': raw_status,
@@ -2062,6 +2090,7 @@ def main():
                 mark_worker_stage(tid, 'result_write')
                 publish_result_event({
                     'row': row, 'line': line,
+                    'ledger_row': dict(row, password=password),
                     'final_status': final_status, 'raw_status': raw_status,
                     'thread_cpu': thread_cpu, 'chk_cpu': chk_cpu,
                     'bucket_cpu': bucket_cpu, 'otp_cpu': otp_cpu,
@@ -2229,6 +2258,7 @@ def main():
         final['register_error_types'] = dict(results['register_error_types'])
         final['worker_stages'] = worker_stage_snapshot()
         final['scheduler'] = task_queue.snapshot()
+        final['checkpoint'] = ledger.checkpoint()
         final['result_queue'] = {
             'size': result_events.qsize(), 'max': result_queue_max,
         }
@@ -2240,6 +2270,9 @@ def main():
             json.dump(final, handle, ensure_ascii=False)
     except OSError:
         pass
+
+    ledger_state = ledger.checkpoint()
+    ledger.close()
 
     fatal_failure = (result_failure[0] if result_failure else
                      producer_error if producer_error is not None else
@@ -2273,8 +2306,13 @@ def main():
     print(f'  其中快照      {snap:.2f}s')
     print(f'  未归因        {rest:.2f}s = {rest / wall:.2f} 核'
           f'  （初始化、设备注册、线程创建）')
-    print(f'每线程 CPU 中位 {statistics.median(results["per_thread_cpu"]):.0f} ms，'
-          f'每线程条数 中位 {statistics.median(results["per_thread_count"]):.0f}')
+    cpu_median = (statistics.median(results['per_thread_cpu'])
+                  if results['per_thread_cpu'] else 0)
+    count_median = (statistics.median(results['per_thread_count'])
+                    if results['per_thread_count'] else 0)
+    print(f'每线程 CPU 中位 {cpu_median:.0f} ms，'
+          f'每线程条数 中位 {count_median:.0f}')
+    print(f'耐久检查点: {ledger_state}')
     print(f'IP 获取失败线程 {results["ip_fail"]}')
     try:
         from fastcheck.protocols.gsa_status import stage_cpu_summary
