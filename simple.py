@@ -36,52 +36,193 @@ DELAYED_RETRY_SECONDS = 3.0
 
 
 class DelayedRetryQueue:
-    """Thread-safe normal queue plus a monotonic delayed-retry heap."""
+    """Bounded ready/retry/inflight scheduler fed by one producer.
 
-    def __init__(self, rows, clock=time.monotonic):
-        self._normal = collections.deque(rows)
+    A retry moves an already-admitted record and therefore never opens a new
+    source-admission slot.  Final records release their slot only after the
+    result merger has flushed them to disk.
+    """
+
+    def __init__(self, rows, clock=time.monotonic, *, ready_max=8192,
+                 max_records=16384, max_bytes=64 * 1024 * 1024,
+                 record_size=None):
+        self._normal = collections.deque()
         self._delayed = []
         self._sequence = 0
+        self._ticket_sequence = 0
         self._clock = clock
-        self._lock = threading.Lock()
+        self._condition = threading.Condition()
+        self._ready_max = max(1, int(ready_max))
+        self._max_records = max(self._ready_max, int(max_records))
+        self._max_bytes = max(1024, int(max_bytes))
+        self._record_size = record_size or self._default_record_size
+        self._admitted = 0
+        self._admitted_bytes = 0
+        self._inflight = {}
+        self._thread_ticket = threading.local()
+        self._completed = 0
+        self._producer_done = False
+        self._producer_error = None
+        self._stopped = False
+        self._producer = threading.Thread(
+            target=self._produce, args=(iter(rows),),
+            name='account-producer', daemon=True)
+        self._producer.start()
+
+    @staticmethod
+    def _default_record_size(task):
+        try:
+            return max(1, sum(len(str(value).encode('utf-8'))
+                              for value in task) + 32)
+        except TypeError:
+            return max(1, len(str(task).encode('utf-8')) + 32)
+
+    def _produce(self, rows):
+        try:
+            for task in rows:
+                size = self._record_size(task)
+                if size > self._max_bytes:
+                    raise ValueError('single task exceeds scheduler byte budget')
+                with self._condition:
+                    while (not self._stopped and
+                           (len(self._normal) >= self._ready_max
+                            or self._admitted >= self._max_records
+                            or self._admitted_bytes + size > self._max_bytes)):
+                        self._condition.wait(0.25)
+                    if self._stopped:
+                        break
+                    self._ticket_sequence += 1
+                    ticket = self._ticket_sequence
+                    self._normal.append((ticket, task, size))
+                    self._admitted += 1
+                    self._admitted_bytes += size
+                    self._condition.notify_all()
+        except BaseException as exc:                              # noqa: BLE001
+            with self._condition:
+                self._producer_error = exc
+                self._condition.notify_all()
+        finally:
+            with self._condition:
+                self._producer_done = True
+                self._condition.notify_all()
 
     def pending(self):
-        with self._lock:
-            return len(self._normal) + len(self._delayed)
+        with self._condition:
+            # Keep the worker cohort alive while the bounded producer is
+            # waiting for admission space, even if ready is momentarily empty.
+            return self._admitted + (0 if self._producer_done else 1)
 
     def delayed_count(self):
-        with self._lock:
+        with self._condition:
             return len(self._delayed)
 
     def ready_wait(self):
         """Return 0 for ready work, seconds until retry, or None if empty."""
-        with self._lock:
+        with self._condition:
             if self._delayed and self._delayed[0][0] <= self._clock():
                 return 0.0
             if self._normal:
                 return 0.0
             if self._delayed:
                 return max(0.0, self._delayed[0][0] - self._clock())
+            if not self._producer_done or self._inflight:
+                return 0.05
             return None
 
     def take(self):
-        with self._lock:
+        with self._condition:
+            if not self._normal and not self._delayed and not self._producer_done:
+                self._condition.wait(0.1)
             now = self._clock()
             if self._delayed and self._delayed[0][0] <= now:
-                _, _, task, context = heapq.heappop(self._delayed)
+                _, _, ticket, task, context, size = heapq.heappop(self._delayed)
+                self._inflight[ticket] = size
+                self._thread_ticket.value = ticket
                 return task, context, True
             if self._normal:
-                return self._normal.popleft(), None, False
+                ticket, task, size = self._normal.popleft()
+                self._inflight[ticket] = size
+                self._thread_ticket.value = ticket
+                self._condition.notify_all()
+                return task, None, False
             return None, None, False
 
     def defer(self, task, context, delay=DELAYED_RETRY_SECONDS):
-        with self._lock:
+        with self._condition:
+            ticket = getattr(self._thread_ticket, 'value', None)
+            if ticket not in self._inflight:
+                raise RuntimeError('cannot defer a task that is not inflight')
+            size = self._inflight.pop(ticket)
+            self._thread_ticket.value = None
             self._sequence += 1
             heapq.heappush(
                 self._delayed,
                 (self._clock() + max(0.0, float(delay)), self._sequence,
-                 task, context))
+                 ticket, task, context, size))
+            self._condition.notify_all()
             return len(self._delayed)
+
+    def terminal_ticket(self):
+        """Return the current worker's admission ticket for durable release."""
+        with self._condition:
+            ticket = getattr(self._thread_ticket, 'value', None)
+            if ticket not in self._inflight:
+                raise RuntimeError('current thread has no inflight task')
+            self._thread_ticket.value = None
+            return ticket
+
+    def complete_tickets(self, tickets):
+        """Release exact persisted records and their byte budgets."""
+        tickets = list(tickets)
+        with self._condition:
+            if len(set(tickets)) != len(tickets):
+                raise RuntimeError('duplicate persisted scheduler ticket')
+            missing = [ticket for ticket in tickets
+                       if ticket not in self._inflight]
+            if missing:
+                raise RuntimeError('unknown persisted scheduler ticket')
+            released_bytes = sum(self._inflight.pop(ticket)
+                                 for ticket in tickets)
+            self._admitted -= len(tickets)
+            self._admitted_bytes -= released_bytes
+            self._completed += len(tickets)
+            self._condition.notify_all()
+
+    def complete(self, count=1):
+        """Release persisted terminal records back to the source producer."""
+        count = max(0, int(count))
+        with self._condition:
+            if count > len(self._inflight):
+                raise RuntimeError('persisted completion exceeds inflight tasks')
+            tickets = list(self._inflight)[:count]
+        self.complete_tickets(tickets)
+
+    def finished(self):
+        with self._condition:
+            return (self._producer_done and self._producer_error is None
+                    and self._admitted == 0)
+
+    def producer_error(self):
+        with self._condition:
+            return self._producer_error
+
+    def snapshot(self):
+        with self._condition:
+            return {
+                'ready': len(self._normal), 'delayed': len(self._delayed),
+                'inflight': len(self._inflight), 'admitted': self._admitted,
+                'admitted_bytes': self._admitted_bytes,
+                'completed': self._completed,
+                'producer_done': self._producer_done,
+                'producer_error': (type(self._producer_error).__name__
+                                   if self._producer_error else ''),
+                'stopped': self._stopped,
+            }
+
+    def stop(self):
+        with self._condition:
+            self._stopped = True
+            self._condition.notify_all()
 
 
 def ensure_open_file_limit(threads, resource_module=None):
@@ -883,7 +1024,9 @@ def main():
 
     # 设备与公共头准备好之前不分配账号。共享队列仅在真正准备发业务
     # 请求时弹出一条，因此注册等待/失败不会污染任何账号结果。
-    task_queue = DelayedRetryQueue(rows)
+    task_queue = DelayedRetryQueue(
+        iter(rows), ready_max=8192, max_records=16384,
+        max_bytes=64 * 1024 * 1024)
     active_workers = min(max(0, len(rows)), max(1, args.threads))
     missing_devices = max(0, active_workers - loaded_devices)
     print(f'账号进入共享待领队列 {len(rows)} 条；启动 {active_workers} 个工作线程；'
@@ -899,9 +1042,10 @@ def main():
     info_gate = threading.Lock()       # 全进程只获取一次 anisette 客户端信息
     info_cache = {}
     sink = open(args.out, 'w', encoding='utf-8')
-    write_buffer = []          # 攒够再落盘，避免每条都 fsync
-    result_events = queue.SimpleQueue()  # 只在本进程内传递，不跨进程
+    result_queue_max = max(256, min(4096, active_workers * 2))
+    result_events = queue.Queue(maxsize=result_queue_max)
     result_stop = object()
+    result_failure = []
     stats_runtime = {'batches': 0, 'events': 0, 'max_batch': 0, 'cpu': 0.0}
     worker_leases = {}         # tid -> process-local in-memory device claim
     device_headers = ProcessDeviceHeaderCache()
@@ -991,49 +1135,64 @@ def main():
         """Batch process-local worker results and write JSONL outside the lock."""
         cpu0 = time.thread_time()
         closing = False
-        while not closing:
-            item = result_events.get()
-            if item is result_stop:
-                break
-            batch = [item]
-            # A 2ms window is short enough for live progress and long enough
-            # for a large completion wave to share one statistics lock entry.
-            deadline = time.monotonic() + 0.002
-            while len(batch) < 256:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                try:
-                    item = result_events.get(timeout=remaining)
-                except queue.Empty:
-                    break
+        try:
+            while not closing:
+                item = result_events.get()
                 if item is result_stop:
-                    closing = True
                     break
-                batch.append(item)
-            with lock:
-                merge_result_events(results, batch)
-                if len(results['samples']) > SAMPLE_CAP:
-                    del results['samples'][:-SAMPLE_CAP]
-            write_buffer.extend(event['line'] for event in batch)
-            stats_runtime['batches'] += 1
-            stats_runtime['events'] += len(batch)
-            stats_runtime['max_batch'] = max(
-                stats_runtime['max_batch'], len(batch))
-            stats_runtime['cpu'] = round(time.thread_time() - cpu0, 3)
-            first_result.set()
-            if len(write_buffer) >= 200:
-                lines = write_buffer[:]
-                write_buffer.clear()
+                batch = [item]
+                # A 2ms window is short enough for live progress and long enough
+                # for a large completion wave to share one statistics lock entry.
+                deadline = time.monotonic() + 0.002
+                while len(batch) < 256:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        item = result_events.get(timeout=remaining)
+                    except queue.Empty:
+                        break
+                    if item is result_stop:
+                        closing = True
+                        break
+                    batch.append(item)
+                with lock:
+                    merge_result_events(results, batch)
+                    if len(results['samples']) > SAMPLE_CAP:
+                        del results['samples'][:-SAMPLE_CAP]
+                # Durability is the release point for scheduler admission.
+                # A blocked/failed sink therefore backpressures new input
+                # instead of allowing an unbounded in-memory result tail.
                 with sink_lock:
-                    sink.write('\n'.join(lines) + '\n')
+                    sink.write('\n'.join(event['line'] for event in batch) + '\n')
                     sink.flush()
-        if write_buffer:
-            with sink_lock:
-                sink.write('\n'.join(write_buffer) + '\n')
-                sink.flush()
-            write_buffer.clear()
-        stats_runtime['cpu'] = round(time.thread_time() - cpu0, 3)
+                task_queue.complete_tickets(
+                    event['_scheduler_ticket'] for event in batch)
+                stats_runtime['batches'] += 1
+                stats_runtime['events'] += len(batch)
+                stats_runtime['max_batch'] = max(
+                    stats_runtime['max_batch'], len(batch))
+                stats_runtime['cpu'] = round(time.thread_time() - cpu0, 3)
+                first_result.set()
+        except BaseException as exc:                              # noqa: BLE001
+            result_failure.append(exc)
+            stop.set()
+            task_queue.stop()
+        finally:
+            stats_runtime['cpu'] = round(time.thread_time() - cpu0, 3)
+
+    def publish_result_event(event):
+        event['_scheduler_ticket'] = task_queue.terminal_ticket()
+        while True:
+            if result_failure:
+                raise RuntimeError(
+                    f'result merger failed: {type(result_failure[0]).__name__}')
+            try:
+                result_events.put(event, timeout=0.1)
+                return
+            except queue.Full:
+                if stop.is_set() and result_failure:
+                    raise RuntimeError('result merger stopped while queue was full')
 
     def live_writer():
         """每秒把当前进度写成 JSON。分位数只在 done 变化时重算。"""
@@ -1148,6 +1307,11 @@ def main():
                 'writer_cpu': round(time.thread_time() - wcpu0, 2),
                 'main_cpu': round(time.thread_time() - main_cpu0, 2),
                 'stats_merge': dict(stats_runtime),
+                'scheduler': task_queue.snapshot(),
+                'result_queue': {
+                    'size': result_events.qsize(),
+                    'max': result_queue_max,
+                },
                 'otp_fetch': results.get('otp_fetch', 0),
                 'device_ready': device_registered,  # 兼容旧页面/旧汇总器
                 'device_registered': device_registered,
@@ -1866,7 +2030,7 @@ def main():
                        'web_ms': round(web_ms, 1)}
                 line = json.dumps(row, ensure_ascii=False)
                 mark_worker_stage(tid, 'result_write')
-                result_events.put({
+                publish_result_event({
                     'row': row, 'line': line,
                     'final_status': final_status, 'raw_status': raw_status,
                     'thread_cpu': thread_cpu, 'chk_cpu': chk_cpu,
@@ -1971,8 +2135,14 @@ def main():
     # account has a result; then signal the remaining daemon threads and give
     # them one short shared grace period instead of joining them indefinitely.
     while any(thread.is_alive() for thread in threads):
+        producer_error = task_queue.producer_error()
+        if producer_error is not None:
+            stop.set()
+            task_queue.stop()
+            break
         with lock:
-            all_results_written = results['done'] >= len(rows)
+            all_results_written = (results['done'] >= len(rows)
+                                   and task_queue.finished())
         if all_results_written:
             stop.set()
             with device_pool_cv:
@@ -1986,14 +2156,16 @@ def main():
             break
         thread.join(timeout=remaining)
     stop.set()
+    task_queue.stop()
     first_result.set()
     first_public_header.set()
     with device_pool_cv:
         device_pool_cv.notify_all()
-    result_events.put(result_stop)
+    producer_error = task_queue.producer_error()
+    if not result_failure:
+        result_events.put(result_stop, timeout=2)
     stats_thread.join(timeout=10)
-    if stats_thread.is_alive():
-        raise RuntimeError('result merger did not finish')
+    merger_stuck = stats_thread.is_alive()
     wall = time.perf_counter() - started
     sink.close()
     stop.set()
@@ -2026,6 +2198,10 @@ def main():
         final['register_errors'] = results['register_errors']
         final['register_error_types'] = dict(results['register_error_types'])
         final['worker_stages'] = worker_stage_snapshot()
+        final['scheduler'] = task_queue.snapshot()
+        final['result_queue'] = {
+            'size': result_events.qsize(), 'max': result_queue_max,
+        }
         final['startup'] = dict(final.get('startup') or {},
                                 phase='complete' if results['incomplete'] == 0 else 'stopped',
                                 message='任务已完成' if results['incomplete'] == 0 else '任务未完整完成',
@@ -2034,6 +2210,17 @@ def main():
             json.dump(final, handle, ensure_ascii=False)
     except OSError:
         pass
+
+    fatal_failure = (result_failure[0] if result_failure else
+                     producer_error if producer_error is not None else
+                     RuntimeError('result merger did not finish')
+                     if merger_stuck else None)
+    if fatal_failure is not None:
+        if ip_pool is not None:
+            ip_pool.stop()
+        raise RuntimeError(
+            f'bounded pipeline failed: {type(fatal_failure).__name__}: '
+            f'{fatal_failure}')
 
     done = results['done']
     cpu = results['cpu']

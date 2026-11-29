@@ -278,6 +278,7 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(('second', 'pw2'), second)
         self.assertIsNone(context)
         self.assertFalse(was_retry)
+        queue.complete()
         self.assertAlmostEqual(3.0, queue.ready_wait())
         self.assertEqual((None, None, False), queue.take())
         now[0] += 3.0
@@ -285,7 +286,98 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, retried)
         self.assertEqual({'attempts': 1}, context)
         self.assertTrue(was_retry)
+        queue.complete()
         self.assertEqual(0, queue.pending())
+
+    def test_scheduler_releases_exact_byte_budget_after_persistence(self):
+        rows = [('a' * 20, 'x'), ('b' * 20, 'y')]
+        queue = DelayedRetryQueue(
+            rows, ready_max=1, max_records=1, max_bytes=80,
+            record_size=lambda task: len(task[0]))
+        first, _, _ = queue.take()
+        self.assertEqual(rows[0], first)
+        ticket = queue.terminal_ticket()
+        before = queue.snapshot()
+        self.assertEqual(20, before['admitted_bytes'])
+        queue.complete_tickets([ticket])
+        deadline = time.monotonic() + 1
+        while queue.snapshot()['completed'] < 1 or queue.ready_wait() != 0:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        second, _, _ = queue.take()
+        self.assertEqual(rows[1], second)
+        ticket = queue.terminal_ticket()
+        queue.complete_tickets([ticket])
+        self.assertEqual(0, queue.snapshot()['admitted_bytes'])
+
+    def test_scheduler_reports_oversized_record_without_false_completion(self):
+        queue = DelayedRetryQueue(
+            [('oversized', 'row')], ready_max=1, max_records=1,
+            max_bytes=1024, record_size=lambda task: 1025)
+        deadline = time.monotonic() + 1
+        while queue.producer_error() is None:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        self.assertIsInstance(queue.producer_error(), ValueError)
+        self.assertFalse(queue.finished())
+
+    def test_scheduler_stop_unblocks_a_full_producer(self):
+        queue = DelayedRetryQueue(
+            ((str(index), 'pw') for index in range(1000)),
+            ready_max=1, max_records=1, max_bytes=1024)
+        deadline = time.monotonic() + 1
+        while queue.snapshot()['admitted'] != 1:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        queue.stop()
+        deadline = time.monotonic() + 1
+        while not queue.snapshot()['producer_done']:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        self.assertTrue(queue.snapshot()['stopped'])
+
+    def test_unpersisted_results_backpressure_source_admission(self):
+        queue = DelayedRetryQueue(
+            ((str(index), 'pw') for index in range(100)),
+            ready_max=2, max_records=3, max_bytes=4096)
+        tickets = []
+        deadline = time.monotonic() + 1
+        while len(tickets) < 3:
+            task, _, _ = queue.take()
+            if task is None:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+                continue
+            tickets.append(queue.terminal_ticket())
+        time.sleep(.03)
+        snapshot = queue.snapshot()
+        self.assertEqual(3, snapshot['admitted'])
+        self.assertFalse(snapshot['producer_done'])
+        queue.complete_tickets(tickets)
+        queue.stop()
+
+    def test_all_long_backoffs_remain_bounded_and_not_finished(self):
+        now = [10.0]
+        queue = DelayedRetryQueue(
+            ((str(index), 'pw') for index in range(10)),
+            clock=lambda: now[0], ready_max=2, max_records=2,
+            max_bytes=4096)
+        deadline = time.monotonic() + 1
+        deferred = 0
+        while deferred < 2:
+            task, _, _ = queue.take()
+            if task is None:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+                continue
+            queue.defer(task, {'retry': 1}, delay=60)
+            deferred += 1
+        snapshot = queue.snapshot()
+        self.assertEqual(2, snapshot['admitted'])
+        self.assertEqual(2, snapshot['delayed'])
+        self.assertFalse(queue.finished())
+        self.assertAlmostEqual(60.0, queue.ready_wait())
+        queue.stop()
 
     def test_retry_waiting_is_visible_in_progress_panel(self):
         import web

@@ -22,8 +22,8 @@
 | 本地已有能力 | 原生页面、多进程+同步线程、已有大文件分片上传链；业务/上传测试本次未重新运行 |
 | 本次已确认源码事实 | 页面 analyse_accounts()、父进程 count_accounts() 会扫描；子进程 load_accounts() 全量读取并固定种子洗牌后切片 |
 | 容量语义 | 当前 threads 是每进程线程数；目标 2000 应明确为授权测试的节点总容量上限，不能静默改旧配置解释 |
-| 实现进度 | Task 0～3 ACCEPTED；Task 4 READY；其余 Task NOT_STARTED |
-| 下一步 | 执行 Task 4：全链路有界调度；新范围执行路径仍未启用 |
+| 实现进度 | Task 0～4 ACCEPTED；Task 5 READY；其余 Task NOT_STARTED |
+| 下一步 | 执行 Task 5：多进程范围读取与容量语义；Task 4 有界调度已验收 |
 | 本轮修订源 | /Users/xxx/Documents/并发3/NODE_UPGRADE_PLAN.md |
 | 本轮完善副本 | /Users/xxx/Documents/fast3-device-pool-transaction-PdLPxP/supplemental-node-task-plan-q9mhz69b/MODIFIED_FILE.md |
 
@@ -376,6 +376,8 @@ lease_epoch 每次授权换代单调增加。过期后首次提交的旧批次�
 
 验收：全部长退避、producer 异常、结果写入阻塞、队列满和超长行测试下不无限增长；worker 不因瞬时空队列提前退出；完成判定来自一致的调度状态；STOP 能解除受控等待，阻塞 I/O 有截止时间。
 
+状态：ACCEPTED。`DelayedRetryQueue` 现由单一 producer 流式供给，ready/admitted/bytes/inflight/delayed 和未持久化结果均有硬上限；重试保留原 admission ticket，结果仅在 JSONL flush 后按精确 ticket/字节释放。producer/超长记录/STOP/全长退避/结果背压均有回归。1GB `loop_1G.txt` 离线 8 进程×100 线程验收完整持久化 26,441,179 条、身份和与平方和一致、零网络请求，观测峰值 ready=2,048、admitted=2,916（上限 4,096）、result=512（上限 512），48.050 秒、约 550,280 条/秒、最大子进程 RSS 60,407,808 字节。该数字仅验证数据管线，不代表网络业务吞吐。
+
 回滚：仅在小合成文件和旧配置下切回旧队列；大文件任务停在已保存状态，不自动切回无界路径。
 
 不做：不靠“retry 很少”假设，不以强制丢结果释放内存。
@@ -640,7 +642,7 @@ lease_epoch 每次授权换代单调增加。过期后首次提交的旧批次�
 
 ## 15. 下一步与继续规则
 
-用户已经批准按顺序开始开发。Task 0～3 已通过；下一步只执行 Task 4：全链路有界调度，Task 5 前仍不使用新范围执行路径；不能跳到 NodeAgent、总控界面或 2000 线程真实请求。
+用户已经批准按顺序开始开发。Task 0～4 已通过；下一步只执行 Task 5：多进程范围读取与容量语义；Task 4 已完成全链路有界调度；不能跳到 NodeAgent、总控界面或 2000 线程真实请求。
 
 后续继续时先读当前状态、Task 状态和最近验收记录，执行第一个未验收任务。Task 1 只包接口；Task 2 实现单一准备者；Task 3 接入上传/页面/计数复用；Task 5 才替换多进程范围执行；Task 7 形成当前本地版本准入。Task 8 后再连接真实总控；11A/11B 通过后仅运行 11C 的授权合成单片验收，Task 11 ACCEPTED 后才开放一般 managed 准入。
 

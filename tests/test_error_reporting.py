@@ -214,12 +214,14 @@ def test_worker_result_path_has_no_global_statistics_lock():
     start = source.index("mark_worker_stage(tid, 'result_write')")
     end = source.index('served += 1', start)
     worker_result_path = source[start:end]
-    assert 'result_events.put(' in worker_result_path
+    assert 'publish_result_event(' in worker_result_path
     assert 'with lock:' not in worker_result_path
     merger = source[source.index('def result_merger():'):
                     source.index('def live_writer():')]
     assert 'merge_result_events(results, batch)' in merger
     assert 'while len(batch) < 256' in merger
+    assert 'result_events.put(event, timeout=0.1)' in merger
+    assert 'task_queue.complete_tickets(' in merger
 
 
 def test_proxy_starvation_keeps_pending_worker_alive():
