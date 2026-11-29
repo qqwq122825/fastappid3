@@ -57,6 +57,158 @@
 这里的“并发”指正在执行或等待网络 I/O 的工作线程上限，不等于每秒请求数。实际
 吞吐由上游延迟、代理质量、CPU 密码学开销、网络带宽和目标服务限流共同决定。
 
+### 2.2 当前代码与 Python 环境基线
+
+以下为 2026-11-29 在仓库中实际检查得到的事实。评审时应以这些事实为现状，不能
+把本文后续提出的 PostgreSQL、Vue、NodeAgent 或 updater 误认为已经实现。
+
+#### Git 与生产版本
+
+| 项目 | 当前值 |
+|---|---|
+| 仓库分支 | `main` |
+| 当前已部署业务代码基线 | `8a65f2d6b6319a3db5801bd1b0711d10817afdea` |
+| 页面版本 | `v2026.11.29.6` |
+| 当前入口 | `web.py` |
+| 当前端口 | `8600` |
+| 服务方式 | systemd 直接运行 `.venv/bin/python web.py` |
+| Web 框架 | 无 Flask/Gunicorn；使用标准库 `ThreadingHTTPServer` |
+| 节点控制模式 | 只有当前本地 Web 模式；managed/NodeAgent 尚未实现 |
+
+#### 当前代码结构
+
+```text
+web.py（3931 行）
+  ├─ 原生 HTML/CSS/JS 页面
+  ├─ 配置持久化、上传、任务启停、状态、分页结果、历史任务
+  └─ ThreadingHTTPServer
+
+run_mp.py（555 行）
+  ├─ 多进程 job 构建
+  ├─ 子进程启动/停止
+  └─ 进程状态与结果汇总
+
+simple.py（2148 行）
+  ├─ 当前生产同步线程 worker
+  ├─ 账号读取和延迟重试
+  ├─ 设备/IP/公共头生命周期
+  └─ GSA、Web 复核和结果分类
+
+fastcheck/
+  └─ GSA/IDMSA/SRP/TLS、状态映射和协议实现
+
+gsafast/
+  └─ 设备、代理、进程内 IP 池和 worker 辅助
+
+upload_store.py（419 行）
+  └─ 40GB 分片上传、会话恢复、校验和 ZIP 流式解压
+
+simple_async.py（636 行）
+  └─ 异步实验实现，不是当前 Web 生产入口
+```
+
+当前业务主链为：
+
+```text
+web.py → run_mp.py → simple.py → fastcheck/ + gsafast/ippool.py
+```
+
+#### 当前持久化
+
+当前没有 PostgreSQL、ClickHouse、Redis 或 SQLite 任务库，主要依赖本地文件：
+
+```text
+data/uploads/                 上传文件
+data/current-accounts.json    当前文件选择
+data/devices-simple/          设备池
+data/live.json                实时状态
+data/mp-p*.jsonl              分进程结果
+data/task-history/            历史任务
+secrets.json                  代理接口等本机密钥
+```
+
+`data/`、`secrets.json`、`.env` 已被 Git 忽略。当前 40GB 上传链已经实现 64MB 分片、
+断点续传、fsync、服务重启恢复、单 TXT ZIP 流式解压、120GB 解压上限和 100 倍
+压缩比限制；但执行链仍会把账号加载为完整 Python 列表。
+
+#### 依赖声明
+
+`requirements.txt` 当前声明：
+
+```text
+requests>=2.31
+PySocks>=1.7.1
+gmpy2==2.3.2
+portalocker>=2.7
+websockets>=15,<18
+python-socks>=2.7,<3
+aiohttp>=3.10,<4
+aiohttp-socks>=0.10,<1
+```
+
+同步线程是生产模型；`aiohttp`/`aiohttp-socks` 仅服务异步实验模块和相关回归测试。
+SRP 大数运算使用 `gmpy2==2.3.2`。
+
+#### 本地开发环境实测
+
+```text
+OS: macOS 15.5 arm64
+CPU 架构: arm64，10 个逻辑 CPU
+Python: CPython 3.15.1
+OpenSSL: 4.1.0
+SQLite: 3.54.1
+gmpy2: 2.3.2
+requests: 2.34.2
+PySocks: 1.7.1
+portalocker: 4.4.2
+websockets: 17.4
+python-socks: 3.2.2
+aiohttp: 3.14.5
+aiohttp-socks: 0.12.0
+```
+
+本地 `.venv` 存在一个依赖漂移：已安装 `python-socks==3.2.2`，但
+`requirements.txt` 要求 `<3`；按 requirements dry-run 会降到 `2.8.2`。`pip check`
+仍显示正常，因为它只检查已安装包之间的依赖，不验证仓库 requirements 是否完全
+一致。进入 Task 1 前必须重建干净环境并生成可复现锁文件，不能拿当前漂移环境作为
+生产制品依据。
+
+#### 生产目标环境
+
+当前 `DEPLOY.md` 定义：
+
+```text
+Linux x86_64（Ubuntu 22.04/24.04、Debian 12 或同类）
+Python 3.11+，推荐 3.12/3.13
+libgmp-dev + libmpfr-dev + libmpc-dev
+足够的 RLIMIT_NOFILE、出口带宽、临时端口和数据盘
+```
+
+本地开发机是 Python 3.15/arm64，生产目标是 Linux x86_64/Python 3.12～3.13，
+因此制品必须在目标平台构建，并在 Linux 上重新执行性能和兼容验收，不能用本地
+macOS 吞吐代表服务器吞吐。
+
+#### 当前测试基线
+
+```text
+unittest: 166 tests passed（1.080s）
+py_compile: web.py/run_mp.py/simple.py/upload_store.py passed
+```
+
+测试过程中出现少量 `ResourceWarning: unclosed file .../run.log`，虽然没有导致失败，
+但属于已确认技术债，Task 1 应增加日志句柄生命周期修复和回归检查。当前环境未安装
+pytest、Flask、Gunicorn 或 psutil；测试框架是标准库 `unittest`。
+
+#### 当前尚未实现
+
+- `TaskSpec`、`TaskRunner`、流式 `AccountSource`、`ResultSink`；
+- `.fidx` 稀疏行索引和有界账号队列；
+- 亿级结果存储；
+- Controller API、Vue 总控、PostgreSQL；
+- NodeAgent、managed 模式、节点心跳；
+- 分片租约、批量幂等结果、outbox；
+- 单仓库双制品构建、签名发布清单、node-updater 和灰度回滚。
+
 ---
 
 ## 3. 当前实现与核心问题
