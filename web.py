@@ -30,6 +30,7 @@ from upload_store import (MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_PART_BYTE
                           create_session, finalize_session, save_text,
                           session_record, session_status, stream_text,
                           update_session)
+from gsanode import TaskRunner, TaskSpec
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIVE = os.path.join(HERE, 'data', 'live.json')
@@ -1442,16 +1443,22 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     account_info = analyse_accounts(accounts)
     account_total = max(0, int(account_info.get('total') or 0)
                         - int(account_info.get('format_error') or 0))
-    total = min(limit, account_total) if limit else account_total
     os.makedirs(os.path.dirname(LIVE), exist_ok=True)
     processes = max(1, min(int(processes or 1), 64))
-    # 账号少于配置并发时，不启动空转进程，也不让代理池、设备池按
-    # 800 之类的名义并发预热。每个进程最多承载 threads 个账号；
-    # 最后一批不足时由 run_mp 再把该子进程的线程数缩到实际条数。
-    if total > 0:
-        processes = min(processes, max(1, (total + threads - 1) // threads))
-        if processes == 1:
-            threads = min(threads, total)
+    task_spec = TaskSpec.from_legacy_local(
+        accounts, processes=processes, per_process_threads=threads,
+        limit=limit, timeout=flow_timeout, retry=max(0, int(retry or 0)),
+        settings={
+            'verify_web': bool(verify_web),
+            'per_ip': int(per_ip),
+            'otp_reuse': max(0, min(50, int(otp_reuse or 0))),
+            'anisette_proxy': bool(anisette_proxy),
+            'device_max_uses': max(0, int(device_max_uses or 0)),
+        })
+    run_plan = TaskRunner(task_spec).plan_web_start(account_total)
+    total = run_plan.effective_total
+    processes = run_plan.process_count
+    threads = run_plan.per_process_threads
     _reset_run_artifacts(processes)
     run_out = os.path.join(HERE, 'data', f'run-{int(time.time())}.jsonl')
     STATE['run_out'] = run_out

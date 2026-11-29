@@ -26,6 +26,7 @@ if os.path.isdir(os.path.join(HERE, 'fastcheck')):
 from simple import (histogram_median, histogram_value_at, proxy_api_default,
                     write_startup_live)     # noqa: E402  凭据统一从 secrets/env 读
 from fastcheck.devices import registered_device_slots  # noqa: E402
+from gsanode import TaskRunner, TaskSpec  # noqa: E402
 _LOCAL_PYTHON = os.path.join(HERE, '.venv', 'bin', 'python')
 PYTHON = _LOCAL_PYTHON if os.path.exists(_LOCAL_PYTHON) else sys.executable
 DATA = os.path.join(HERE, 'data')
@@ -43,32 +44,27 @@ def count_accounts(path):
 
 
 def build_jobs(args, total):
-    # 先按"文件里真实有多少条"截断 limit，否则 limit=200 而只有 100 条时，
-    # 预期总数会算成 200，任务永远停在 incomplete。
-    available = max(0, total - args.offset)
-    effective = available if not args.limit else min(args.limit, available)
-    requested_processes = max(1, int(args.processes or 1))
-    per_process_threads = max(1, int(args.threads or 1))
-    process_count = min(
-        requested_processes,
-        max(1, (effective + per_process_threads - 1) // per_process_threads),
-    ) if effective else 0
-    per = (effective + process_count - 1) // process_count if process_count else 0
+    # Task 1 routes range planning through the shared TaskRunner while keeping
+    # every legacy CLI semantic unchanged.  Task 2 replaces only the source.
+    spec = TaskSpec.from_legacy_local(
+        getattr(args, 'accounts', None) or '<legacy-accounts>',
+        processes=max(1, int(args.processes or 1)),
+        per_process_threads=max(1, int(args.threads or 1)),
+        limit=max(0, int(args.limit or 0)),
+        offset=max(0, int(args.offset or 0)),
+    )
+    plan = TaskRunner(spec).plan_worker_ranges(total)
     jobs = []
-    for index in range(process_count):
-        offset = args.offset + index * per
-        left = effective - index * per
-        count = min(per, left)
-        if count <= 0:
-            break
+    for item in plan.ranges:
+        index = item.index
         result_prefix = str(getattr(args, 'result_prefix', '') or '').strip()
         result_path = (f'{result_prefix}-p{index}.jsonl' if result_prefix else
                        os.path.join(DATA, f'mp-p{index}.jsonl'))
         jobs.append({
             'index': index,
-            'offset': offset,
-            'limit': count,
-            'threads': min(per_process_threads, count),
+            'offset': item.row_start,
+            'limit': item.row_count,
+            'threads': item.threads,
             'slot_base': args.slot_base + index * args.threads,
             'out': result_path,
             'live': os.path.join(DATA, f'live-p{index}.json'),
