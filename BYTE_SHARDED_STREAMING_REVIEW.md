@@ -1,12 +1,24 @@
 # ID 校验节点 10GiB 以上账号文件字节分片流式执行方案
 
 > 文档版本：第三轮整合稿
-> 状态：T0/T1 已实现并通过本地测试；T2–T6 待开发及实机验收
-> 修订日期：2026-11-29（Asia/Shanghai）
+> 状态：T0/T1 已实现；T2/T3 新增离线组件及本机 F1 证据；生产接入和 T4–T6 待完成
+> 修订日期：2026-11-30（Asia/Shanghai）
 > 项目代码基线：`v2026.11.29.13`，`main`
 > 仓库：<https://github.com/qqwq122825/fastappid3.git>
 
 > 实施进度（2026-11-29）：T0 契约已随本文冻结；T1 的字节边界读取器、固定分片计划、计划持久化及独立 oracle/随机性质测试已实现。T2–T6 仍待开发和实机验收，因此默认执行路由仍保持旧实现，未取得的 F1/F2、容量与性能证据不作完成声明。
+
+### 2026-11-30 续做检查点（基于 main@d6ab6a5，未切换生产路由）
+
+- `gsanode/byte_range_source.py` 原字节保持不变，T1 不重写。
+- 新增 `gsanode.stream_credit.RetirementWindow`：按物理偏移链准入，按 ledger 连续水位释放；最老缺口存在时，后继终态不释放退休窗口。
+- 新增 `OwnedByteQueue`：条数/字节双界、出队不释放、结果派发前预留、取消唤醒，以及条数/字节/时间/停止触发的部分批次封送。输入与排空使用独立实例；收费由调用者保守覆盖对象、复制及编码 scratch。这些原语尚未替换 simple.py 的生产调度器，不宣称节点总 RSS 或生产重试内存已验收。
+- 新增 `gsanode.local_ledger.ByteResultLedger`（schema 3）：固定 manifest、稳定源行 ID、所有物理行终态、连续退休/前缀计数、首次终态、追加前去重、JSONL 定位/校验、提交长度对账/截尾、commit_id 不确定提交查询、checkpoint 缓存重建、结果集跨进程排他。恢复查询有部分索引，启动不读取历史结果全集。
+- 保留 `LocalResultLedger` 的旧稠密 ID 接口，双向拒绝混用 ledger schema，不自动迁移既有任务。
+- 离线 F1 测试使用本机独立子进程 `os._exit(73)`，覆盖 process/power_loss 两档的追加前、半写、追加后、flush 后、SQLite begin 前、commit 前/后，以及 power_loss 的 fsync 后。另测 ENOSPC/EIO/EACCES/EROFS、真实 fsync 报错、SQLite 锁冲突/提交返回不确定、两个写入者、短文件/校验破坏、旧 checkpoint 和空片/prefix 完成事件。**这不是系统崩溃或断电测试，不是 F2 验收。**
+- 本轮全量测试：340 passed, 37 subtests passed（最终证据见既有事务目录 VERIFICATION.txt）。
+- **首个未完成步骤**：将退休窗口、派发前排空预留和有界批次真正接入 simple.py 的输入/重试/结果所有权；再完成 T4 的固定计划与 full/prefix 执行、严格 limit 恢复，以及 T5 页面/容量控制。当前 web/run_mp/simple 仍走旧索引路线，尚不能宣称普通大文件无需扫描即发网络请求。
+- 后续必须在真实 Windows/Linux 节点复验锁、源文件不可变约束和 F1；F2、1GiB/10GiB 端到端、容量及页面 SLO 仍待验收。不得把本轮离线组件测试写成 T2/T3/T4 全链路或 T6 完成。
 
 ## 0. 方案结论与适用范围
 

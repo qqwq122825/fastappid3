@@ -180,3 +180,21 @@ class Task6LocalLedgerTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_legacy_writer_and_reader_refuse_byte_schema_without_mutating_it(tmp_path):
+    import sqlite3
+    import pytest
+    from gsanode import ByteResultLedger
+    manifest = dict(task_id='fixture', source_generation_id='source', fixed_plan_id='plan',
+                    logical_shard_id=0, range_start=0, range_end=100, aligned_start=0,
+                    route='full', limit=0, durability='process', parser_version=1, max_line_bytes=64)
+    db = tmp_path / 'byte.sqlite3'
+    with ByteResultLedger(db, jsonl_path=tmp_path / 'byte.jsonl', manifest=manifest):
+        pass
+    with pytest.raises(LedgerIdentityError):
+        LocalResultLedger(db, source_identity='old', row_start=0, row_count=1)
+    with pytest.raises(LedgerIdentityError):
+        LocalResultLedger.open_existing(db)
+    with sqlite3.connect(db) as reader:
+        assert not reader.execute("SELECT name FROM sqlite_master WHERE name IN ('results','meta')").fetchall()

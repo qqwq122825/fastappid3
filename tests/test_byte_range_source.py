@@ -118,3 +118,26 @@ def test_empty_file_has_no_shards_or_lines(tmp_path):
     plan = plan_byte_shards(path, processes=8, total_concurrency=1000)
     assert plan.shards == ()
     assert list(ByteRangeAccountSource(path, 0, 0).iter_lines()) == []
+
+
+def test_physical_offsets_not_dense_ids_feed_byte_retirement(tmp_path):
+    from gsanode import ByteResultLedger
+    raw = b'\xef\xbb\xbf\r\na----p\rbroken\n\xff----p\r\n' + b'x' * 200 + b'\n'
+    path = tmp_path / 'input.txt'; path.write_bytes(raw)
+    lines = collect(path, [0], max_line_bytes=64)
+    plan = plan_byte_shards(path, processes=1, total_concurrency=1)
+    manifest = dict(task_id='fixture', source_generation_id=plan.source.generation_id,
+                    fixed_plan_id=plan.fixed_plan_id, logical_shard_id=0,
+                    range_start=0, range_end=len(raw), aligned_start=0,
+                    route='full', limit=0, durability='process', parser_version=1, max_line_bytes=64)
+    with ByteResultLedger(tmp_path / 'db', jsonl_path=tmp_path / 'out.jsonl', manifest=manifest) as ledger:
+        for line in reversed(lines):
+            state = ledger.commit_batch([dict(line_start_offset=line.line_start_offset,
+                next_line_start=line.next_line_start, kind=line.kind,
+                result=dict(email=line.account, status='stub'))])
+            if line.line_start_offset:
+                assert state['next_safe_offset'] == 0
+        assert state['next_safe_offset'] == len(raw)
+        assert state['durable_valid_terminal'] == 1
+        assert state['durable_skipped_terminal'] == 4
+        assert state['retired_prefix_physical'] == len(lines)

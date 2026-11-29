@@ -10,12 +10,14 @@ from .preparation import (IndexedLocalFileSource, PreparedSource,
                           PreparationService, SourceChangedError)
 from .result_sink import CallbackResultSink, ResultSink
 from .local_ledger import (CHECKPOINT_VERSION, LOCAL_RESULT_VERSION,
-                           LedgerIdentityError, LocalResultLedger)
+                           ByteResultLedger, LedgerCorruptionError,
+                           LedgerIdentityError, LedgerOwnershipError, LocalResultLedger)
 from .runner import LegacyRunPlan, ProcessRange, TaskRunner
 from .task_spec import ExecutionSpec, SourceSpec, TaskSpec
 
 __all__ = [
     "AccountRecord", "AccountSource", "BOUNDARY_RULE_VERSION",
+    "ByteResultLedger", "LedgerCorruptionError", "LedgerOwnershipError",
     "ByteRangeAccountSource", "ByteShard", "ByteShardPlan",
     "CallbackResultSink", "ExecutionSpec", "LineKind", "PhysicalLine",
     "IndexedLocalFileSource", "LedgerIdentityError", "LocalResultLedger",
