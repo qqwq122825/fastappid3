@@ -42,7 +42,7 @@ TASK_STATE = os.path.join(HERE, 'data', 'task-process.json')
 TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-simple')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.11.29.8'
+APP_VERSION = '2026.11.29.9'
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
 MAX_JSON_BYTES = 64 * 1024 * 1024
 INLINE_PREPARATION_BYTES = 8 * 1024 * 1024
@@ -2718,6 +2718,10 @@ transition:width .15s}.upload-prog.error .track>i{background:var(--red)}
 .upload-prog.done .track>i{background:var(--green)}
 .upload-prog .meta{display:flex;justify-content:space-between;gap:10px;margin-top:5px;
 font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
+.upload-prog .cancel-row{display:flex;justify-content:flex-end;margin-top:7px}
+.upload-prog .cancel-upload{width:auto;padding:6px 12px;border-color:#fecaca;
+color:var(--red);font-size:12px;background:#fff}
+.upload-prog .cancel-upload:hover{background:#fef2f2}
 .pool-meta{display:grid;grid-template-columns:minmax(170px,.7fr) minmax(0,2fr)
 minmax(230px,1fr);column-gap:24px;row-gap:8px;align-items:start;
 padding:12px 0 6px;border-top:1px solid var(--line);font-size:12px;
@@ -2797,6 +2801,8 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
         <div class="upload-prog" id="uploadProgress">
           <div class="track"><i id="uploadBar"></i></div>
           <div class="meta"><span id="uploadPercent">0%</span><span id="uploadDetail">--</span></div>
+          <div class="cancel-row"><button class="btn ghost cancel-upload" id="cancelUpload"
+            type="button" hidden>取消上传</button></div>
         </div>
       </div>
 
@@ -3144,6 +3150,15 @@ const MAX_UPLOAD_BYTES = 40 * 1024 * 1024 * 1024;
 const MAX_UPLOAD_GB = MAX_UPLOAD_BYTES / 1024 / 1024 / 1024;
 const UPLOAD_PART_BYTES = 64 * 1024 * 1024;
 const fileInput = $('file');
+const cancelUploadBtn = $('cancelUpload');
+let activeUploadXhr = null;
+let uploadCancelRequested = false;
+cancelUploadBtn.onclick = () => {
+  uploadCancelRequested = true;
+  cancelUploadBtn.disabled = true;
+  cancelUploadBtn.textContent = '正在取消…';
+  if(activeUploadXhr) activeUploadXhr.abort();
+};
 $('drop').onclick = () => {
   // 先清空，否则重复选同一个文件时浏览器不会再触发 change。
   fileInput.value = '';
@@ -3169,6 +3184,10 @@ async function upload(file){
   const bar = $('uploadBar');
   const percentLabel = $('uploadPercent');
   const detail = $('uploadDetail');
+  uploadCancelRequested = false;
+  cancelUploadBtn.hidden = false;
+  cancelUploadBtn.disabled = false;
+  cancelUploadBtn.textContent = '取消上传';
   $('accName').textContent = file.name;
   if(file.size > MAX_UPLOAD_BYTES){
     const msg = `文件过大（上限 ${MAX_UPLOAD_GB}GB）`;
@@ -3195,6 +3214,7 @@ async function upload(file){
     const session = await initResponse.json();
     if(!initResponse.ok || session.error) throw new Error(session.error || `HTTP ${initResponse.status}`);
     try{ localStorage.setItem(resumeKey, session.id); }catch(e){}
+    if(uploadCancelRequested) throw new Error('上传已取消');
 
     let offset = Number(session.received || 0);
     while(offset < file.size){
@@ -3219,12 +3239,14 @@ async function upload(file){
           break;
         }catch(e){
           lastError = e;
+          if(uploadCancelRequested) break;
           if(attempt<2) await new Promise(resolve=>setTimeout(resolve,1000*(attempt+1)));
         }
       }
       if(lastError) throw lastError;
     }
 
+    cancelUploadBtn.hidden = true;
     const finishResponse = await fetch('/api/upload/finish',{
       method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({id:session.id})});
@@ -3257,32 +3279,46 @@ async function upload(file){
     $('hint').style.color = 'var(--green)';
   }catch(e){
     const msg = e.message || e;
-    progress.classList.add('error');
-    status.textContent = `上传失败：${msg}`;
-    status.style.color = 'var(--red)';
+    if(uploadCancelRequested || msg === '分片上传已取消' || msg === '上传已取消'){
+      progress.className = 'upload-prog show';
+      status.textContent = `上传已取消，重新选择 ${file.name} 可断点续传`;
+      status.style.color = 'var(--dim)';
+    }else{
+      progress.classList.add('error');
+      status.textContent = `上传失败：${msg}`;
+      status.style.color = 'var(--red)';
+    }
     $('hint').textContent = status.textContent;
-    $('hint').style.color = 'var(--red)';
+    $('hint').style.color = status.style.color;
+  }finally{
+    activeUploadXhr = null;
+    cancelUploadBtn.hidden = true;
+    cancelUploadBtn.disabled = false;
+    cancelUploadBtn.textContent = '取消上传';
   }
 }
 
 function uploadPart(uploadId, offset, blob, onProgress){
   return new Promise((resolve,reject)=>{
     const xhr = new XMLHttpRequest();
+    activeUploadXhr = xhr;
+    const clearActive = () => { if(activeUploadXhr === xhr) activeUploadXhr = null; };
     xhr.open('POST','/api/upload/chunk?id='+encodeURIComponent(uploadId)
       +'&offset='+encodeURIComponent(offset));
     xhr.setRequestHeader('Content-Type','application/octet-stream');
     xhr.timeout = 30 * 60 * 1000;
     xhr.upload.onprogress = event => { if(event.lengthComputable) onProgress(event.loaded); };
     xhr.onload = () => {
+      clearActive();
       let value;
       try{ value=JSON.parse(xhr.responseText); }
       catch(e){ reject(new Error(`分片响应异常：HTTP ${xhr.status}`)); return; }
       if(xhr.status<200 || xhr.status>=300 || value.error) reject(new Error(value.error||`HTTP ${xhr.status}`));
       else resolve(value);
     };
-    xhr.onerror = () => reject(new Error('分片网络中断'));
-    xhr.ontimeout = () => reject(new Error('分片上传超时'));
-    xhr.onabort = () => reject(new Error('分片上传已取消'));
+    xhr.onerror = () => { clearActive(); reject(new Error('分片网络中断')); };
+    xhr.ontimeout = () => { clearActive(); reject(new Error('分片上传超时')); };
+    xhr.onabort = () => { clearActive(); reject(new Error('分片上传已取消')); };
     xhr.send(blob);
   });
 }
