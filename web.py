@@ -42,7 +42,7 @@ TASK_STATE = os.path.join(HERE, 'data', 'task-process.json')
 TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-simple')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.11.29.7'
+APP_VERSION = '2026.11.29.8'
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
 MAX_JSON_BYTES = 64 * 1024 * 1024
 INLINE_PREPARATION_BYTES = 8 * 1024 * 1024
@@ -3211,7 +3211,7 @@ async function upload(file){
             const eta = speed>0 ? Math.max(0,(file.size-overall)/1048576/speed) : 0;
             bar.style.width = `${pct.toFixed(1)}%`;
             percentLabel.textContent = `${pct.toFixed(1)}%`;
-            detail.textContent = `${(overall/1073741824).toFixed(2)} / ${(file.size/1073741824).toFixed(2)} GB · ${speed.toFixed(1)} MB/s · 剩 ${Math.ceil(eta)} 秒`;
+            detail.textContent = `${(overall/1073741824).toFixed(2)} / ${(file.size/1073741824).toFixed(2)} GB · ${speed.toFixed(1)} MB/s · 剩 ${((s)=>s>=60?Math.floor(s/60)+'分'+Math.ceil(s%60)+'秒':Math.ceil(s)+'秒')(Math.ceil(eta))}`;
             status.textContent = `正在上传 ${file.name}（可断点续传）…`;
           });
           offset = Number(sent.received);
@@ -3903,7 +3903,7 @@ async function tick(){
     .map(([k,v])=>`${k} ${num(v)}`).join(' · ');
   $('mRegErr').textContent = `注册换代理 ${num(d.register_errors)}`
     + (reTop ? ` · ${reTop}` : '');
-  $('mEta').textContent = d.eta == null ? '--' : `剩 ${Math.round(d.eta)} 秒`;
+  $('mEta').textContent = d.eta == null ? '--' : `剩 ${((s)=>s>=60?Math.floor(s/60)+'分'+Math.ceil(s%60)+'秒':Math.ceil(s)+'秒')(Math.round(d.eta))}`;
 
   $('stateTag').innerHTML = d.running
     ? `<span class="dot" style="background:var(--blue)"></span>${startupActive ? '启动中 · '+(startupLabels[startup.phase] || '初始化') : '运行中'}`
