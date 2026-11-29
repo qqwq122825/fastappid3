@@ -289,6 +289,12 @@ def _execute_range(payload: dict, reports) -> None:
         network_lock = threading.Lock()
         network_latencies = []
         worker_errors = []
+        synthetic_delay_seconds = max(
+            0.0, float(payload.get('synthetic_delay_seconds') or 0.0))
+        worker_lifecycle_lock = threading.Lock()
+        workers_started = 0
+        active_workers = 0
+        peak_active_workers = 0
         sampler_stop = threading.Event()
         scheduler_peaks = {
             'ready': 0, 'delayed': 0, 'inflight': 0,
@@ -353,45 +359,58 @@ def _execute_range(payload: dict, reports) -> None:
 
         def run_worker():
             nonlocal queue_peak, network_remaining, stop_claimed
-            while not stop.is_set():
-                # Serialize only the admission decision so STOP has a hard
-                # upper bound. Network/result work remains fully concurrent.
-                with stop_claim_lock:
-                    if stop_after and stop_claimed >= stop_after:
-                        stop.set(); scheduler.stop(); break
-                    task, _, _ = scheduler.take()
-                    if task is not None and stop_after:
-                        stop_claimed += 1
-                        if stop_claimed >= stop_after:
-                            stop.set(); scheduler.stop()
-                if task is None:
-                    wait = scheduler.ready_wait()
-                    if wait is None:
-                        break
-                    time.sleep(min(0.01, max(0.001, wait)))
-                    continue
-                ticket = scheduler.terminal_ticket()
-                with network_lock:
-                    probe = network_remaining > 0
-                    if probe:
-                        network_remaining -= 1
-                try:
-                    row, network_ms = _result_row(
-                        task, payload.get('loopback_url', '') if probe else '')
-                except BaseException:  # keep the admission ticket releasable
+            nonlocal workers_started, active_workers, peak_active_workers
+            with worker_lifecycle_lock:
+                workers_started += 1
+                active_workers += 1
+                peak_active_workers = max(peak_active_workers, active_workers)
+            try:
+                while not stop.is_set():
+                    # Serialize only the admission decision so STOP has a hard
+                    # upper bound. Network/result work remains fully concurrent.
+                    with stop_claim_lock:
+                        if stop_after and stop_claimed >= stop_after:
+                            stop.set(); scheduler.stop(); break
+                        task, _, _ = scheduler.take()
+                        if task is not None and stop_after:
+                            stop_claimed += 1
+                            if stop_claimed >= stop_after:
+                                stop.set(); scheduler.stop()
+                    if task is None:
+                        wait = scheduler.ready_wait()
+                        if wait is None:
+                            break
+                        time.sleep(min(0.01, max(0.001, wait)))
+                        continue
+                    ticket = scheduler.terminal_ticket()
                     with network_lock:
-                        worker_errors.append(traceback.format_exc())
-                    row, network_ms = _result_row(task)
-                if network_ms is not None:
-                    with network_lock:
-                        network_latencies.append(network_ms)
-                results.put((ticket, row))
-                try:
-                    depth = results.qsize()
-                except (NotImplementedError, OSError):
-                    depth = 0
-                with queue_peak_lock:
-                    queue_peak = max(queue_peak, depth)
+                        probe = network_remaining > 0
+                        if probe:
+                            network_remaining -= 1
+                    try:
+                        row, network_ms = _result_row(
+                            task, payload.get('loopback_url', '') if probe else '')
+                    except BaseException:  # keep the ticket releasable
+                        with network_lock:
+                            worker_errors.append(traceback.format_exc())
+                        row, network_ms = _result_row(task)
+                    if network_ms is not None:
+                        with network_lock:
+                            network_latencies.append(network_ms)
+                    # Acceptance-only latency makes every configured worker
+                    # observable without contacting a third-party service.
+                    if synthetic_delay_seconds:
+                        time.sleep(synthetic_delay_seconds)
+                    results.put((ticket, row))
+                    try:
+                        depth = results.qsize()
+                    except (NotImplementedError, OSError):
+                        depth = 0
+                    with queue_peak_lock:
+                        queue_peak = max(queue_peak, depth)
+            finally:
+                with worker_lifecycle_lock:
+                    active_workers -= 1
 
         threads = [threading.Thread(target=run_worker,
                                     name=f'fixture-{index}', daemon=True)
@@ -420,6 +439,9 @@ def _execute_range(payload: dict, reports) -> None:
             'checkpoint': checkpoint, 'scheduler': snapshot,
             'scheduler_peaks': scheduler_peaks,
             'result_queue_peak': queue_peak,
+            'worker_threads_started': workers_started,
+            'worker_threads_peak_alive': peak_active_workers,
+            'synthetic_delay_ms': synthetic_delay_seconds * 1000.0,
             'source_read_bytes': source.last_read_bytes,
             'source_seek_offset': source.last_seek_offset,
             'source_end_offset': source.last_end_offset,
@@ -502,6 +524,10 @@ def _run_phase(jobs: list[dict], common: dict, phase: str,
         'source_read_bytes': sum(item['source_read_bytes'] for item in rows),
         'result_queue_peak_sum': sum(
             item['result_queue_peak'] for item in rows),
+        'worker_threads_started_sum': sum(
+            item['worker_threads_started'] for item in rows),
+        'worker_threads_peak_alive_sum': sum(
+            item['worker_threads_peak_alive'] for item in rows),
         'scheduler_peak_ready_sum': sum(
             item['scheduler_peaks']['ready'] for item in rows),
         'scheduler_peak_admitted_sum': sum(
@@ -697,6 +723,7 @@ def run_acceptance(args) -> dict:
         'commit_batch': args.commit_batch,
         'phase_timeout': args.phase_timeout,
         'network_probes': args.network_probes_per_process,
+        'synthetic_delay_seconds': args.synthetic_delay_ms / 1000.0,
     }
     loopback = _LoopbackFixture(); loopback.start()
     common['loopback_url'] = loopback.url
@@ -736,6 +763,11 @@ def run_acceptance(args) -> dict:
     resumed = _run_phase(jobs, common, 'resume')
     stages['resume'] = resumed
     for phase in (stopped, resumed):
+        if phase['worker_threads_started_sum'] != plan.total_threads:
+            raise AssertionError(
+                f'{phase["phase"]} did not start every configured worker: '
+                f'{phase["worker_threads_started_sum"]} != '
+                f'{plan.total_threads}')
         observed_limits = {
             'ready records': (
                 phase['scheduler_peak_ready_sum'], args.ready_max),
@@ -835,6 +867,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help='process-group result queue budget')
     parser.add_argument('--commit-batch', type=int, default=256)
     parser.add_argument('--network-probes-per-process', type=int, default=4)
+    parser.add_argument(
+        '--synthetic-delay-ms', type=float, default=0.0,
+        help='acceptance-only per-record delay; never calls a third party')
     parser.add_argument('--rss-budget-mib', type=int, default=1024)
     parser.add_argument('--stop-deadline-seconds', type=float, default=10.0)
     parser.add_argument('--ui-p95-limit-ms', type=float, default=500.0)

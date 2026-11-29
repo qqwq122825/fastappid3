@@ -24,6 +24,7 @@ class Task7AcceptanceHarnessTest(unittest.TestCase):
                 '--scheduler-mib', '1',
                 '--result-queue', '32',
                 '--commit-batch', '16',
+                '--synthetic-delay-ms', '1',
                 '--rss-budget-mib', '1024',
                 # Two 1MiB reader chunks dominate this deliberately tiny
                 # fixture; the formal 10GiB profile remains capped at 1.35x.
@@ -35,6 +36,12 @@ class Task7AcceptanceHarnessTest(unittest.TestCase):
             self.assertEqual(2048, result['stages']['verification']['exact_rows'])
             self.assertEqual(2, result['stages']['plan']['processes'])
             self.assertEqual(8, result['stages']['plan']['total_threads'])
+            self.assertEqual(
+                8, result['stages']['stop']['worker_threads_started_sum'])
+            self.assertEqual(
+                8, result['stages']['stop']['worker_threads_peak_alive_sum'])
+            self.assertEqual(
+                8, result['stages']['resume']['worker_threads_started_sum'])
             self.assertEqual(64, result['stages']['stop']['persisted_this_phase'])
             self.assertEqual(
                 [32, 32],
