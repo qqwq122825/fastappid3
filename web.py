@@ -565,6 +565,11 @@ def read_live():
     except (OSError, TypeError, ValueError):
         # 历史索引失败不能影响实时进度；下一次轮询会再次尝试。
         pass
+    # Workers and the multiprocess parent retain the full histogram to compute
+    # exact p50/p90.  The browser only consumes those derived values; sending
+    # every latency bucket once per second can grow the poll payload to tens of
+    # kilobytes and make a busy dashboard appear frozen.
+    live.pop('latency_hist', None)
     return live
 
 
