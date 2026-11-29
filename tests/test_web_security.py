@@ -201,24 +201,24 @@ class ConsoleRequestTests(unittest.TestCase):
                 self.assertTrue(handler.close_connection)
 
     def test_oversize_body_closes_connection_without_reading(self):
-        handler = make_handler('/api/login', {}, length=web.MAX_UPLOAD_BYTES + 1)
+        handler = make_handler('/api/upload?name=batch.txt', cookie=self.cookie(),
+                               raw=b'', length=web.MAX_UPLOAD_BYTES + 1)
+        handler.headers.replace_header('Content-Type', 'application/octet-stream')
         handler.rfile = Mock()
         response = handler._do_post()
-        self.assertIn('256MB', response['error'])
+        self.assertIn('8GB', response['error'])
         handler.rfile.read.assert_not_called()
         self.assertTrue(handler.close_connection)
 
-    def test_gzip_upload_rejects_decompressed_oversize(self):
-        class OversizeBytes:
-            def __len__(self):
-                return web.MAX_UPLOAD_BYTES + 1
-
+    def test_compressed_upload_requires_page_refresh(self):
         handler = make_handler('/api/upload?name=batch.txt', cookie=self.cookie(), raw=b'gzip')
         handler.headers.replace_header('Content-Type', 'application/octet-stream')
         handler.headers['Content-Encoding'] = 'gzip'
-        with patch.object(web.gzip, 'decompress', return_value=OversizeBytes()):
-            response = handler._do_post()
-        self.assertIn('256MB', response['error'])
+        handler.rfile = Mock()
+        response = handler._do_post()
+        self.assertIn('不再压缩', response['error'])
+        handler.rfile.read.assert_not_called()
+        self.assertTrue(handler.close_connection)
 
     def test_empty_stop_request_is_still_valid(self):
         handler = make_handler('/api/stop', cookie=self.cookie(), raw=b'')
@@ -300,7 +300,7 @@ class ConsoleRequestTests(unittest.TestCase):
             self.assertEqual(3, state['device_registered'])
             self.assertEqual(3, state['device_ready'])
             self.assertEqual(3, state['device_total'])
-            self.assertEqual('2026.11.29.3', state['version'])
+            self.assertEqual('2026.11.29.4', state['version'])
 
     def test_linux_process_group_cpu_sums_parent_and_children(self):
         parent = '1 (parent) S 0 77 0 0 0 0 0 0 0 0 200 100 0 0 0 0 0 0 0 0\n'
@@ -338,10 +338,60 @@ class ConsoleRequestTests(unittest.TestCase):
     def test_unauthenticated_raw_upload_does_not_write_files(self):
         handler = make_handler('/api/upload', raw=b'fixture')
         handler.headers.replace_header('Content-Type', 'application/octet-stream')
-        handler._upload = Mock()
+        handler._upload_stream = Mock()
         response = handler._do_post()
         self.assertTrue(response.get('need_login'))
-        handler._upload.assert_not_called()
+        handler._upload_stream.assert_not_called()
+        self.assertTrue(handler.close_connection)
+
+    def test_raw_upload_streams_to_disk_and_strips_utf8_bom(self):
+        class TrackingBytesIO(io.BytesIO):
+            def __init__(self, value):
+                super().__init__(value)
+                self.requested = []
+
+            def read(self, size=-1):
+                self.requested.append(size)
+                return super().read(size)
+
+        with tempfile.TemporaryDirectory() as directory:
+            uploads = os.path.join(directory, 'uploads')
+            state_file = os.path.join(directory, 'current-accounts.json')
+            state = dict(web.STATE)
+            state.update(accounts='', pending_accounts=None, take_pending=False)
+            raw = '\ufefffixture@example.com----password\n'.encode('utf-8')
+            handler = make_handler('/api/upload?name=batch.txt', cookie=self.cookie(), raw=raw)
+            handler.headers.replace_header('Content-Type', 'application/octet-stream')
+            handler.rfile = TrackingBytesIO(raw)
+            with patch.object(web, 'UPLOAD_DIR', uploads), \
+                 patch.object(web, 'DEFAULT_ACCOUNTS', os.path.join(directory, 'accounts.txt')), \
+                 patch.object(web, 'ACCOUNT_STATE', state_file), \
+                 patch.object(web, 'STATE', state), \
+                 patch.object(web, 'is_running', return_value=False), \
+                 patch.object(web, 'UPLOAD_CHUNK_BYTES', 7), \
+                 patch.object(web.time, 'time_ns', return_value=1790000200000000000):
+                result = handler._do_post()
+            self.assertTrue(result['uploaded'])
+            self.assertEqual(1, result['total'])
+            with open(state['accounts'], 'rb') as handle:
+                self.assertEqual(b'fixture@example.com----password\n', handle.read())
+            self.assertGreater(len(handler.rfile.requested), 1)
+            self.assertLessEqual(max(handler.rfile.requested), 7)
+
+    def test_interrupted_stream_upload_removes_partial_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            uploads = os.path.join(directory, 'uploads')
+            raw = b'partial'
+            handler = make_handler('/api/upload?name=batch.txt', cookie=self.cookie(),
+                                   raw=raw, length=len(raw) + 20)
+            handler.headers.replace_header('Content-Type', 'application/octet-stream')
+            with patch.object(web, 'UPLOAD_DIR', uploads), \
+                 patch.object(web.time, 'time_ns', return_value=1790000200000000000):
+                result = handler._do_post()
+            self.assertIn('上传中断', result['error'])
+            residual = [os.path.join(root, name)
+                        for root, _, names in os.walk(uploads) for name in names]
+            self.assertEqual([], residual)
 
     def test_cached_account_history_uses_opaque_ids_and_selects_persistently(self):
         with tempfile.TemporaryDirectory() as directory:

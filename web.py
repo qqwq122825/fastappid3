@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import argparse
 import array
+import codecs
 import collections
-import gzip
 import hashlib
 import json
 import os
@@ -35,9 +35,11 @@ TASK_STATE = os.path.join(HERE, 'data', 'task-process.json')
 TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-simple')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.11.29.3'
-MAX_UPLOAD_BYTES = 256 * 1024 * 1024
-MAX_UPLOAD_MB = MAX_UPLOAD_BYTES // (1024 * 1024)
+APP_VERSION = '2026.11.29.4'
+MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024
+MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
+MAX_JSON_BYTES = 64 * 1024 * 1024
+UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024
 
 
 NUM_RE = re.compile(r'([?&]num=)\d+')
@@ -2047,10 +2049,28 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.close_connection = True
             return self._json({'error': 'Content-Length 必须是非负整数'})
-        if length > MAX_UPLOAD_BYTES:
-            # 请求体尚未读取，关闭连接以免后续请求误读残留字节。
+        content_type = (self.headers.get('Content-Type') or '').lower()
+        is_stream_upload = (self.path.startswith('/api/upload') and
+                            'application/octet-stream' in content_type)
+        if is_stream_upload:
+            # 大文件在读取请求体前完成鉴权和大小校验。拒绝时关闭连接，
+            # 避免未读字节污染后续 HTTP 请求。
+            if not self._authorized():
+                self.close_connection = True
+                return self._json({'error': '请先输入密码', 'need_login': True})
+            if length > MAX_UPLOAD_BYTES:
+                self.close_connection = True
+                return self._json({'error': f'文件过大（上限 {MAX_UPLOAD_GB}GB）'})
+            if self.headers.get('Content-Encoding'):
+                self.close_connection = True
+                return self._json({'error': '新版上传不再压缩，请刷新页面后重试'})
+            from urllib.parse import urlparse, parse_qs
+            query = parse_qs(urlparse(self.path).query)
+            name = (query.get('name') or ['accounts.txt'])[0]
+            return self._json(self._upload_stream(name, length))
+        if length > MAX_JSON_BYTES:
             self.close_connection = True
-            return self._json({'error': f'上传内容过大（上限 {MAX_UPLOAD_MB}MB）'})
+            return self._json({'error': '请求内容过大（上限 64MB）'})
         # POST /api/stop has no request body.  Keep the transport body empty
         # while validating Content-Length; substituting ``{}`` before this
         # check made a valid zero-byte request look like an interrupted upload
@@ -2059,29 +2079,6 @@ class Handler(BaseHTTPRequestHandler):
         if len(raw) != length:
             return self._json({'error':
                 f'上传中断：应收到 {length} 字节，实际收到 {len(raw)} 字节，请重试'})
-
-        # 文件上传直接发送原始字节，避免浏览器先把大文件读成字符串、再做一遍
-        # JSON 转义和复制。保留下面的 JSON 分支以兼容旧页面。
-        content_type = (self.headers.get('Content-Type') or '').lower()
-        if self.path.startswith('/api/upload') and \
-                'application/octet-stream' in content_type:
-            if not self._authorized():
-                return self._json({'error': '请先输入密码', 'need_login': True})
-            from urllib.parse import urlparse, parse_qs
-            query = parse_qs(urlparse(self.path).query)
-            name = (query.get('name') or ['accounts.txt'])[0]
-            if 'gzip' in (self.headers.get('Content-Encoding') or '').lower():
-                try:
-                    raw = gzip.decompress(raw)
-                except (OSError, EOFError):
-                    return self._json({'error': '压缩文件损坏，请重新选择文件上传'})
-                if len(raw) > MAX_UPLOAD_BYTES:
-                    return self._json({'error': f'解压后内容过大（上限 {MAX_UPLOAD_MB}MB）'})
-            try:
-                content = raw.decode('utf-8-sig')
-            except UnicodeDecodeError:
-                return self._json({'error': '文件不是 UTF-8 文本，请转换编码后重试'})
-            return self._json(self._upload({'name': name, 'content': content}))
 
         try:
             payload = json.loads((raw or b'{}').decode('utf-8'))
@@ -2176,6 +2173,59 @@ class Handler(BaseHTTPRequestHandler):
         path = os.path.join(UPLOAD_DIR, f'{int(time.time())}-{safe}')
         with open(path, 'w', encoding='utf-8') as handle:
             handle.write(content)
+        return self._finish_uploaded_path(path)
+
+    def _upload_stream(self, name, length):
+        """Stream one UTF-8 account file to disk with bounded memory use."""
+        if length <= 0:
+            return {'error': '文件内容为空'}
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        partial_dir = os.path.join(UPLOAD_DIR, '.partial')
+        os.makedirs(partial_dir, exist_ok=True)
+        name = os.path.basename(str(name or 'accounts.txt'))
+        safe = ''.join(c for c in name if c.isalnum() or c in '._-') or 'accounts.txt'
+        path = os.path.join(UPLOAD_DIR, f'{time.time_ns()}-{safe}')
+        temporary = os.path.join(
+            partial_dir, f'{time.time_ns()}-{os.getpid()}-{threading.get_ident()}.part')
+        decoder = codecs.getincrementaldecoder('utf-8-sig')('strict')
+        remaining = int(length)
+        has_content = False
+        try:
+            with open(temporary, 'w', encoding='utf-8', newline='') as handle:
+                while remaining:
+                    chunk = self.rfile.read(min(UPLOAD_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        raise EOFError(
+                            f'上传中断：还差 {remaining} 字节，请重试')
+                    remaining -= len(chunk)
+                    text = decoder.decode(chunk, final=False)
+                    if not has_content and text.strip():
+                        has_content = True
+                    handle.write(text)
+                tail = decoder.decode(b'', final=True)
+                if not has_content and tail.strip():
+                    has_content = True
+                handle.write(tail)
+            if not has_content:
+                os.remove(temporary)
+                return {'error': '文件内容为空'}
+            os.replace(temporary, path)
+        except UnicodeDecodeError:
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
+            return {'error': '文件不是 UTF-8 文本，请转换编码后重试'}
+        except (EOFError, OSError) as exc:
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
+            return {'error': str(exc)}
+        return self._finish_uploaded_path(path)
+
+    def _finish_uploaded_path(self, path):
+        """Select a completed upload and return its streaming analysis."""
         # 空闲时立即选中新上传文件；运行中则只缓存为下一轮，绝不改变当前任务输入。
         if is_running():
             STATE['pending_accounts'] = path
@@ -2372,6 +2422,13 @@ font-feature-settings:"tnum" 1,"lnum" 1}
 .prog .bar>i{display:block;height:100%;width:0;background:var(--blue);transition:width .4s}
 .prog .meta{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);
 margin-top:7px;font-family:inherit;font-variant-numeric:tabular-nums}
+.upload-prog{display:none;margin-top:8px}.upload-prog.show{display:block}
+.upload-prog .track{height:8px;background:#eef1f5;border-radius:6px;overflow:hidden}
+.upload-prog .track>i{display:block;width:0;height:100%;background:var(--blue);
+transition:width .15s}.upload-prog.error .track>i{background:var(--red)}
+.upload-prog.done .track>i{background:var(--green)}
+.upload-prog .meta{display:flex;justify-content:space-between;gap:10px;margin-top:5px;
+font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
 .pool-meta{display:grid;grid-template-columns:minmax(170px,.7fr) minmax(0,2fr)
 minmax(230px,1fr);column-gap:24px;row-gap:8px;align-items:start;
 padding:12px 0 6px;border-top:1px solid var(--line);font-size:12px;
@@ -2448,6 +2505,10 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
         <div class="drop" id="drop">点击或拖入 .txt（账号----密码）</div>
         <input type="file" id="file" accept=".txt,.csv" style="display:none">
         <div class="hint" id="accInfo"></div>
+        <div class="upload-prog" id="uploadProgress">
+          <div class="track"><i id="uploadBar"></i></div>
+          <div class="meta"><span id="uploadPercent">0%</span><span id="uploadDetail">--</span></div>
+        </div>
       </div>
 
       <div class="field">
@@ -2790,8 +2851,8 @@ $('saveApi').onclick = saveApiFn;
 loadApi();
 
 /* ---- 上传 ---- */
-const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
-const MAX_UPLOAD_MB = MAX_UPLOAD_BYTES / 1024 / 1024;
+const MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024;
+const MAX_UPLOAD_GB = MAX_UPLOAD_BYTES / 1024 / 1024 / 1024;
 const fileInput = $('file');
 $('drop').onclick = () => {
   // 先清空，否则重复选同一个文件时浏览器不会再触发 change。
@@ -2814,56 +2875,69 @@ $('drop').addEventListener('drop', e => {
 
 async function upload(file){
   const status = $('accInfo');
+  const progress = $('uploadProgress');
+  const bar = $('uploadBar');
+  const percentLabel = $('uploadPercent');
+  const detail = $('uploadDetail');
   $('accName').textContent = file.name;
   if(file.size > MAX_UPLOAD_BYTES){
-    const msg = `文件过大（上限 ${MAX_UPLOAD_MB}MB）`;
+    const msg = `文件过大（上限 ${MAX_UPLOAD_GB}GB）`;
     status.textContent = `上传失败：${msg}`;
     status.style.color = 'var(--red)';
     $('hint').textContent = status.textContent;
     $('hint').style.color = 'var(--red)';
     return;
   }
-  status.textContent = `正在读取 ${file.name}…`;
+  progress.className = 'upload-prog show';
+  bar.style.width = '0%';
+  percentLabel.textContent = '0%';
+  detail.textContent = `0 / ${(file.size/1073741824).toFixed(2)} GB`;
+  status.textContent = `正在上传 ${file.name}…`;
   status.style.color = 'var(--dim)';
   try{
-    let body = file;
-    const headers = {'Content-Type':'application/octet-stream'};
-    if('CompressionStream' in window){
-      status.textContent = `正在压缩 ${file.name}…`;
-      body = await new Response(
-        file.stream().pipeThrough(new CompressionStream('gzip'))).blob();
-      headers['Content-Encoding'] = 'gzip';
-    }
-    const fromSize = (file.size/1048576).toFixed(1);
-    const toSize = (body.size/1048576).toFixed(1);
-    status.textContent = body === file
-      ? `正在上传 ${file.name}（${fromSize} MB）…`
-      : `正在上传 ${file.name}（${fromSize} → ${toSize} MB）…`;
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 600000);
-    let response;
-    try{
-      response = await fetch('/api/upload?name='+encodeURIComponent(file.name),{
-        method:'POST',
-        headers,
-        body,
-        signal:ctl.signal});
-    }finally{
-      clearTimeout(timer);
-    }
-    const text = await response.text();
+    const started = performance.now();
+    const response = await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/upload?name='+encodeURIComponent(file.name));
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.timeout = 6 * 60 * 60 * 1000;
+      xhr.upload.onprogress = event => {
+        if(!event.lengthComputable) return;
+        const pct = Math.min(100, event.loaded / event.total * 100);
+        const seconds = Math.max(.001, (performance.now()-started)/1000);
+        const speed = event.loaded / 1048576 / seconds;
+        const eta = speed > 0 ? Math.max(0, (event.total-event.loaded)/1048576/speed) : 0;
+        bar.style.width = `${pct.toFixed(1)}%`;
+        percentLabel.textContent = `${pct.toFixed(1)}%`;
+        detail.textContent = `${(event.loaded/1073741824).toFixed(2)} / ${(event.total/1073741824).toFixed(2)} GB · ${speed.toFixed(1)} MB/s · 剩 ${Math.ceil(eta)} 秒`;
+        status.textContent = pct >= 100
+          ? `上传完成，正在分析账号文件…`
+          : `正在上传 ${file.name}…`;
+      };
+      xhr.onload = () => resolve({ok:xhr.status>=200&&xhr.status<300,
+                                  status:xhr.status, text:xhr.responseText});
+      xhr.onerror = () => reject(new Error('网络中断，请重试'));
+      xhr.ontimeout = () => reject(new Error('上传超过 6 小时，请检查网络后重试'));
+      xhr.onabort = () => reject(new Error('上传已取消'));
+      xhr.send(file);
+    });
+    const text = response.text;
     let res;
     try{ res = JSON.parse(text); }
     catch(e){ throw new Error(`服务返回 HTTP ${response.status}：${text.slice(0,120)}`); }
     if(!response.ok || res.error) throw new Error(res.error || `HTTP ${response.status}`);
     renderAccounts(res);
     await loadAccountHistory();
+    progress.classList.add('done');
+    bar.style.width = '100%';
+    percentLabel.textContent = '100%';
+    detail.textContent = `已完成 · ${(file.size/1073741824).toFixed(2)} GB`;
     status.style.color = 'var(--green)';
     $('hint').textContent = `已上传 ${res.name}：${num(res.total)} 条`;
     $('hint').style.color = 'var(--green)';
   }catch(e){
-    const msg = e && e.name === 'AbortError' ? '上传超过 10 分钟，请检查网络后重试'
-      : (e.message || e);
+    const msg = e.message || e;
+    progress.classList.add('error');
     status.textContent = `上传失败：${msg}`;
     status.style.color = 'var(--red)';
     $('hint').textContent = status.textContent;
