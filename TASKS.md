@@ -22,8 +22,8 @@
 | 本地已有能力 | 原生页面、多进程+同步线程、已有大文件分片上传链；业务/上传测试本次未重新运行 |
 | 本次已确认源码事实 | 页面 analyse_accounts()、父进程 count_accounts() 会扫描；子进程 load_accounts() 全量读取并固定种子洗牌后切片 |
 | 容量语义 | 当前 threads 是每进程线程数；目标 2000 应明确为授权测试的节点总容量上限，不能静默改旧配置解释 |
-| 实现进度 | Task 0～4 ACCEPTED；Task 5 READY；其余 Task NOT_STARTED |
-| 下一步 | 执行 Task 5：多进程范围读取与容量语义；Task 4 有界调度已验收 |
+| 实现进度 | Task 0～5 ACCEPTED；Task 6 READY；其余 Task NOT_STARTED |
+| 下一步 | 执行 Task 6：本地耐久结果、停止恢复与有界导出；Task 5 范围执行已验收 |
 | 本轮修订源 | /Users/xxx/Documents/并发3/NODE_UPGRADE_PLAN.md |
 | 本轮完善副本 | /Users/xxx/Documents/fast3-device-pool-transaction-PdLPxP/supplemental-node-task-plan-q9mhz69b/MODIFIED_FILE.md |
 
@@ -391,6 +391,8 @@ lease_epoch 每次授权换代单调增加。过期后首次提交的旧批次�
 
 验收：0/1/2/12/16 进程及少记录、不可整除、非零 offset、limit=0/越界、负值拒绝均覆盖；合法范围并集精确匹配预期且互斥；总线程数不超资源/配置上限。记录逐进程读取字节，允许有限定位开销，不允许每个进程完整扫描。2000 是授权测试的总容量上限，不是每进程 2000，也不是 RPS。
 
+状态：ACCEPTED。Web 现在显式传 `total_concurrency`，`TaskRunner` 对 0/1/2/12/16 进程、小批量、不可整除、offset/limit 和负值执行精确规划；旧 `--threads` 每进程语义只留在未传新字段的兼容入口。`run_mp` 仅下发 source index、row_start/row_count 与本进程线程预算，`simple.py` 通过 `open_account_rows()`/`IndexedLocalFileSource` 直接读取自己的互斥范围。1GB `loop_1G.txt` 离线 8进程×100线程完整持久化 26,441,179 条，身份和与平方和一致、零网络请求；八进程合计读取 1,081,326,791 字节，相对 1,073,741,796 字节源文件仅 1.0071×，而不是旧路径理论 8×；墙钟 53.442 秒、约 494,762 条/秒、最大子进程 RSS 56,999,936 字节。该测试只验数据管线。
+
 回滚：停止新任务并保留源/结果；小文件可退回已验收适配入口；不把新总容量字段当旧每进程字段回滚使用。
 
 不做：不跨进程共享线程任务、设备/IP 池；不提供第三方认证服务扩容或规避限流参数。
@@ -642,7 +644,7 @@ lease_epoch 每次授权换代单调增加。过期后首次提交的旧批次�
 
 ## 15. 下一步与继续规则
 
-用户已经批准按顺序开始开发。Task 0～4 已通过；下一步只执行 Task 5：多进程范围读取与容量语义；Task 4 已完成全链路有界调度；不能跳到 NodeAgent、总控界面或 2000 线程真实请求。
+用户已经批准按顺序开始开发。Task 0～5 已通过；下一步只执行 Task 6：本地耐久结果、停止恢复与有界导出；Task 5 已完成多进程索引范围读取与精确总容量；不能跳到 NodeAgent、总控界面或 2000 线程真实请求。
 
 后续继续时先读当前状态、Task 状态和最近验收记录，执行第一个未验收任务。Task 1 只包接口；Task 2 实现单一准备者；Task 3 接入上传/页面/计数复用；Task 5 才替换多进程范围执行；Task 7 形成当前本地版本准入。Task 8 后再连接真实总控；11A/11B 通过后仅运行 11C 的授权合成单片验收，Task 11 ACCEPTED 后才开放一般 managed 准入。
 

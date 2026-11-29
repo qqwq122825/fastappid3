@@ -1043,7 +1043,9 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(web, '_write_task_history_record'), \
                  patch.object(web, 'is_running', return_value=False), \
                  patch.object(web.subprocess, 'Popen', return_value=proc) as popen:
-                result = web.start_job(str(accounts), 63, 0, processes=16)
+                result = web.start_job(
+                    str(accounts), 63, 0, processes=16,
+                    total_concurrency=1000)
                 first = json.loads(live.read_text(encoding='utf-8'))
             self.assertTrue(result['ok'])
             self.assertEqual(16, result['processes'])
@@ -1051,6 +1053,9 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(16, first['startup']['process_total'])
             command = popen.call_args.args[0]
             self.assertEqual('16', command[command.index('--processes') + 1])
+            self.assertEqual(
+                '1000', command[command.index('--total-concurrency') + 1])
+            self.assertIn('--source-index', command)
 
     def test_small_account_batches_shrink_processes_and_child_threads(self):
         from argparse import Namespace

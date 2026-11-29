@@ -767,6 +767,7 @@ new vm.Script(input.source, {filename: 'web-inline.js'}).runInContext(context);
         self.assertIn("const t=Math.max(1, Math.ceil(requested/p));", web.PAGE)
         self.assertIn("$('processes').value=String(p);", web.PAGE)
         self.assertIn("$('threads').value=String(t);", web.PAGE)
+        self.assertIn('total_concurrency:settings.totalConcurrency', web.PAGE)
         self.assertIn("$('totalConcurrency').addEventListener('input', syncConcurrency)", web.PAGE)
         self.assertIn("$('coreCount').addEventListener('input', syncConcurrency)", web.PAGE)
         self.assertIn('id="concurrencySplit"', web.PAGE)

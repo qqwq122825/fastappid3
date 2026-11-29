@@ -39,6 +39,7 @@ class ExecutionSpec:
 
     processes: int
     per_process_threads: int
+    total_concurrency: int | None = None
     limit: int = 0
     offset: int = 0
     timeout: float = 20.0
@@ -49,6 +50,8 @@ class ExecutionSpec:
             raise ValueError("processes must be >= 1")
         if self.per_process_threads < 1:
             raise ValueError("per_process_threads must be >= 1")
+        if self.total_concurrency is not None and self.total_concurrency < 1:
+            raise ValueError("total_concurrency must be >= 1")
         if self.limit < 0 or self.offset < 0:
             raise ValueError("limit and offset must be >= 0")
         if self.timeout <= 0:
@@ -104,6 +107,33 @@ class TaskSpec:
             run_id=run_id or uuid.uuid4().hex,
             mode="local",
             order_policy=LEGACY_ORDER_POLICY,
+            settings=dict(settings or {}),
+        )
+
+    @classmethod
+    def from_stream_local(
+        cls, path: str, *, processes: int, total_concurrency: int,
+        limit: int = 0, offset: int = 0, timeout: float = 20.0,
+        retry: int = 2, run_id: str | None = None,
+        settings: Mapping[str, Any] | None = None,
+    ) -> "TaskSpec":
+        processes = int(processes)
+        total_concurrency = int(total_concurrency)
+        if processes < 1:
+            raise ValueError("processes must be >= 1")
+        if total_concurrency < 1:
+            raise ValueError("total_concurrency must be >= 1")
+        nominal = max(1, (total_concurrency + processes - 1) // processes)
+        return cls(
+            source=SourceSpec(path=str(path)),
+            execution=ExecutionSpec(
+                processes=processes, per_process_threads=nominal,
+                total_concurrency=total_concurrency,
+                limit=int(limit), offset=int(offset), timeout=float(timeout),
+                retry=int(retry),
+            ),
+            run_id=run_id or uuid.uuid4().hex,
+            mode="local", order_policy=STREAM_ORDER_POLICY,
             settings=dict(settings or {}),
         )
 

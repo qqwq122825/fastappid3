@@ -402,6 +402,27 @@ def load_accounts(path, limit, shuffle=True):
     return out
 
 
+def open_account_rows(path, source_index='', offset=0, limit=0):
+    """Open either the indexed streaming range or the legacy loaded source."""
+    offset = max(0, int(offset or 0))
+    limit = max(0, int(limit or 0))
+    if source_index:
+        from gsanode import IndexedLocalFileSource, PreparationService
+        prepared = PreparationService.load_index(source_index, path)
+        reader = IndexedLocalFileSource(prepared)
+        available = max(0, reader.total - offset)
+        count = available if not limit else min(limit, available)
+        rows = ((record.account, record.password)
+                for record in reader.iter_range(offset, count))
+        return rows, count, reader, 'indexed_range'
+    if offset or limit:
+        full = load_accounts(path, 0)
+        rows = full[offset:offset + limit] if limit else full[offset:]
+    else:
+        rows = load_accounts(path, 0)
+    return rows, len(rows), None, 'legacy_loaded'
+
+
 def proxy_alive(proxy, timeout=8.0):
     """探活：经 SOCKS5 打一次 GET，**必须用系统 CA 正常校验**。
 
@@ -832,6 +853,8 @@ class ProcessDeviceHeaderCache:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--accounts', default='/Users/xxx/Downloads/测试.txt')
+    ap.add_argument('--source-index', default='', dest='source_index',
+                    help='已发布的稀疏索引；按范围读取时不再全量加载文件')
     ap.add_argument('--api', default=proxy_api_default())
     ap.add_argument('--fastcheck', default='',
                     help='fastcheck 所在目录；留空则用包内自带的 fastcheck/')
@@ -891,6 +914,8 @@ def main():
     ap.add_argument('--out', default='./data/simple-run.jsonl')
     ap.add_argument('--live', default='./data/live.json', help='实时状态文件，供页面读取')
     args = ap.parse_args()
+    if args.offset < 0 or args.limit < 0 or args.threads < 1:
+        ap.error('offset/limit must be >= 0 and threads must be >= 1')
     flow_timeout = max(1.0, float(args.timeout or 20.0))
     args.timeout = flow_timeout
     args.anisette_timeout = flow_timeout
@@ -964,18 +989,13 @@ def main():
     publish_startup(device_loaded=loaded_devices, device_ready=loaded_devices)
 
     os.makedirs(os.path.dirname(args.out) or '.', exist_ok=True)
-    if args.offset or args.limit:
-        # 先全部读出来再切，保证多进程切分不重叠
-        full = load_accounts(args.accounts, 0)
-        start = max(0, int(args.offset))
-        rows = full[start:start + args.limit] if args.limit else full[start:]
-    else:
-        rows = load_accounts(args.accounts, 0)
-    startup_device_target = min(max(0, len(rows)), max(1, args.threads))
+    rows, row_count, source_reader, source_mode = open_account_rows(
+        args.accounts, args.source_index, args.offset, args.limit)
+    startup_device_target = min(max(0, row_count), max(1, args.threads))
     publish_startup(
-        'proxy_fetch', '正在预热代理 IP', total=len(rows),
+        'proxy_fetch', '正在预热代理 IP', total=row_count,
         device_target=startup_device_target)
-    print(f'账号 {len(rows)} 条（offset={args.offset}）| 线程 {args.threads} '
+    print(f'账号 {row_count} 条（offset={args.offset}）| 线程 {args.threads} '
           f'| 本进程设备 {loaded_devices} 台 | 新槽位 {new_slot_start} '
           f'步长 {max(1, args.new_slot_step)} | SRP {SRP_MATH_BACKEND}')
     if nofile_limit is not None:
@@ -1027,9 +1047,9 @@ def main():
     task_queue = DelayedRetryQueue(
         iter(rows), ready_max=8192, max_records=16384,
         max_bytes=64 * 1024 * 1024)
-    active_workers = min(max(0, len(rows)), max(1, args.threads))
+    active_workers = min(max(0, row_count), max(1, args.threads))
     missing_devices = max(0, active_workers - loaded_devices)
-    print(f'账号进入共享待领队列 {len(rows)} 条；启动 {active_workers} 个工作线程；'
+    print(f'账号进入共享待领队列 {row_count} 条；启动 {active_workers} 个工作线程；'
           f'缺设备线程自行注册 {0 if args.no_register else missing_devices} 台')
 
     def pending_task_count():
@@ -1056,7 +1076,7 @@ def main():
     results = {'done': 0, 'cpu': 0.0, 'by_status': {}, 'per_thread_cpu': [],
                'per_thread_count': [], 'samples': [], 'ip_fail': 0,
                'latency_hist': {},
-               'total': len(rows), 'expected': len(rows), 'started': started,
+               'total': row_count, 'expected': row_count, 'started': started,
                'recent': collections.deque(maxlen=12),
                'device_ready': set(), 'device_in_use': set(),
                'device_registering': set(), 'register_errors': 0,
@@ -1312,6 +1332,16 @@ def main():
                     'size': result_events.qsize(),
                     'max': result_queue_max,
                 },
+                'source_read': ({
+                    'mode': source_mode,
+                    'row_start': max(0, int(args.offset)),
+                    'row_count': row_count,
+                    'seek_offset': source_reader.last_seek_offset,
+                    'bytes': source_reader.last_read_bytes,
+                    'end_offset': source_reader.last_end_offset,
+                } if source_reader is not None else {
+                    'mode': source_mode, 'row_count': row_count,
+                }),
                 'otp_fetch': results.get('otp_fetch', 0),
                 'device_ready': device_registered,  # 兼容旧页面/旧汇总器
                 'device_registered': device_registered,
@@ -1394,7 +1424,7 @@ def main():
                 proxy_api_calls=int(pool.get('api_calls') or 0))
             try:
                 write_startup_live(
-                    args.live, snapshot, total=len(rows), threads=args.threads,
+                    args.live, snapshot, total=row_count, threads=args.threads,
                     accounts=args.accounts, elapsed=snapshot['elapsed'])
             except OSError:
                 pass
@@ -2141,7 +2171,7 @@ def main():
             task_queue.stop()
             break
         with lock:
-            all_results_written = (results['done'] >= len(rows)
+            all_results_written = (results['done'] >= row_count
                                    and task_queue.finished())
         if all_results_written:
             stop.set()
@@ -2172,7 +2202,7 @@ def main():
     live_thread.join(timeout=3)      # 必须等写线程退出，否则它会覆盖最终状态
     startup_thread.join(timeout=3)
     done_now = results['done']
-    expected_now = len(rows)
+    expected_now = row_count
     results['incomplete'] = max(0, expected_now - done_now)
     # The periodic writer may have emitted its last snapshot while workers
     # were still finishing.  Persist the authoritative final counters/rows.
@@ -2322,7 +2352,7 @@ def main():
     tc = sorted(r['thread_cpu_ms'] for r in results['samples'])
     if tc:
         print(f'单条线程 CPU p50={statistics.median(tc):.1f}ms max={max(tc):.1f}ms')
-    expected = len(rows)
+    expected = row_count
     if done != expected:
         missing = expected - done
         print(f'⚠ 未完成：预期 {expected} 条，实际 {done} 条，缺 {missing} 条'

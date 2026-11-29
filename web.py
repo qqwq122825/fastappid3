@@ -1460,7 +1460,8 @@ def _live_state_uncached():
 def start_job(accounts, threads, limit, processes=1, verify_web=False,
               per_ip=6, ip_ttl=50.0, timeout=20.0, anisette_workers=0,
               no_register=False, retry=2, item_timeout=None, anisette_proxy=False,
-              device_max_uses=100, anisette_timeout=20.0, otp_reuse=15):
+              device_max_uses=100, anisette_timeout=20.0, otp_reuse=15,
+              total_concurrency=None):
     if is_running():
         return {'error': '已有任务在跑，先停止'}
     if STATE.get('take_pending') and STATE.get('pending_accounts'):
@@ -1492,8 +1493,10 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     account_total = max(0, int(account_info.get('valid_total') or 0))
     os.makedirs(os.path.dirname(LIVE), exist_ok=True)
     processes = max(1, min(int(processes or 1), 64))
-    task_spec = TaskSpec.from_legacy_local(
-        accounts, processes=processes, per_process_threads=threads,
+    requested_total = max(1, min(
+        int(total_concurrency or (threads * processes)), 16000))
+    task_spec = TaskSpec.from_stream_local(
+        accounts, processes=processes, total_concurrency=requested_total,
         limit=limit, timeout=flow_timeout, retry=max(0, int(retry or 0)),
         settings={
             'verify_web': bool(verify_web),
@@ -1506,6 +1509,9 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     total = run_plan.effective_total
     processes = run_plan.process_count
     threads = run_plan.per_process_threads
+    actual_total_threads = run_plan.total_threads
+    if total <= 0 or processes <= 0 or actual_total_threads <= 0:
+        return {'error': '账号文件没有可执行记录'}
     _reset_run_artifacts(processes)
     run_out = os.path.join(HERE, 'data', f'run-{int(time.time())}.jsonl')
     STATE['run_out'] = run_out
@@ -1519,14 +1525,14 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         'started': time.strftime('%H:%M:%S'), 'elapsed': 0,
         'total': total, 'done': 0, 'rate': 0, 'per_hour': 0,
         'threads': threads, 'processes': processes,
-        'total_threads': min(total, threads * processes),
+        'total_threads': actual_total_threads,
         'by_status': {}, 'recent': [], 'finished': False,
         'startup': {
             'phase': 'device_scan', 'message': '已接收任务，正在读取设备池',
             'process_ready': 0, 'process_total': processes,
             'device_discovered': discovered_devices,
             'device_loaded': 0, 'device_ready': 0,
-            'device_target': min(total, threads * processes),
+            'device_target': actual_total_threads,
             'device_registering': 0,
             'proxy_target': 0, 'proxy_fetched': 0,
             'proxy_available': 0, 'proxy_api_calls': 0,
@@ -1542,7 +1548,8 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         cmd = [PYTHON, os.path.join(HERE, 'run_mp.py'),
                '--accounts', accounts, '--processes', str(processes),
                '--threads', str(threads), '--result-prefix', run_out[:-6],
-               '--source-index', prepared.index_path]
+               '--source-index', prepared.index_path,
+               '--total-concurrency', str(actual_total_threads)]
         cmd += ['--limit', str(limit)]
         api = proxy_api()
         if not api:
@@ -1567,6 +1574,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     else:
         cmd = [PYTHON, os.path.join(HERE, 'simple.py'),
                '--accounts', accounts, '--threads', str(threads),
+               '--source-index', prepared.index_path,
                '--live', LIVE, '--limit', str(limit),
                '--out', run_out,
                '--per-ip', str(per_ip), '--ip-ttl', str(ip_ttl),
@@ -1613,9 +1621,9 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         # 工作进程已经启动；摘要写入失败不能把成功的启动伪装成失败。
         pass
     _TASK_HISTORY_CACHE.update(task_id='', signature=None, written_at=0.0)
-    total_threads = min(total, threads * processes)
     return {'ok': True, 'pid': proc.pid, 'threads': threads, 'processes': processes,
-            'limit': limit, 'total': total, 'total_threads': total_threads}
+            'limit': limit, 'total': total,
+            'total_threads': actual_total_threads}
 
 
 def _count_device_slots():
@@ -2340,7 +2348,8 @@ class Handler(BaseHTTPRequestHandler):
                                        if payload.get('device_max_uses') is not None else 100),
                                    float(payload.get('timeout') or 20),
                                    int(payload.get('otp_reuse')
-                                       if payload.get('otp_reuse') is not None else 15))
+                                       if payload.get('otp_reuse') is not None else 15),
+                                   int(payload.get('total_concurrency') or 0) or None)
             return self._json(result)
         if self.path.startswith('/api/stop'):
             with _LOCK:
@@ -3319,6 +3328,7 @@ function saveTaskSettings(){
 async function start(){
   const settings = saveTaskSettings();
   const body = {threads:+$('threads').value, limit:0,
+    total_concurrency:settings.totalConcurrency,
     processes:+$('processes').value, verify_web:$('vweb').checked,
     per_ip:+$('perip').value, ip_ttl:+$('ttl').value,
     otp_reuse:+$('otpreuse').value,

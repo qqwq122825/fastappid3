@@ -40,6 +40,12 @@ class TaskRunner:
         effective = self._effective_total(source_total)
         processes = execution.processes
         threads = execution.per_process_threads
+        total_budget = (execution.total_concurrency or
+                        threads * execution.processes)
+        if effective == 0:
+            return LegacyRunPlan(
+                effective_total=0, process_count=0,
+                per_process_threads=0, total_threads=0)
         if effective > 0:
             processes = min(
                 processes, max(1, (effective + threads - 1) // threads))
@@ -49,7 +55,7 @@ class TaskRunner:
             effective_total=effective,
             process_count=processes,
             per_process_threads=threads,
-            total_threads=min(effective, threads * processes),
+            total_threads=min(effective, total_budget),
         )
 
     def plan_worker_ranges(self, source_total: int) -> LegacyRunPlan:
@@ -62,19 +68,38 @@ class TaskRunner:
             min(requested, max(1, (effective + threads - 1) // threads))
             if effective else 0
         )
-        per = ((effective + process_count - 1) // process_count
-               if process_count else 0)
         ranges = []
-        for index in range(process_count):
-            row_start = execution.offset + index * per
-            left = effective - index * per
-            row_count = min(per, left)
-            if row_count <= 0:
-                break
-            ranges.append(ProcessRange(
-                index=index, row_start=row_start, row_count=row_count,
-                threads=min(threads, row_count),
-            ))
+        if execution.total_concurrency is not None and process_count:
+            base_rows, extra_rows = divmod(effective, process_count)
+            row_start = execution.offset
+            for index in range(process_count):
+                row_count = base_rows + (1 if index < extra_rows else 0)
+                ranges.append(ProcessRange(
+                    index=index, row_start=row_start, row_count=row_count,
+                    threads=min(threads, row_count),
+                ))
+                row_start += row_count
+        else:
+            per = ((effective + process_count - 1) // process_count
+                   if process_count else 0)
+            for index in range(process_count):
+                row_start = execution.offset + index * per
+                left = effective - index * per
+                row_count = min(per, left)
+                if row_count <= 0:
+                    break
+                ranges.append(ProcessRange(
+                    index=index, row_start=row_start, row_count=row_count,
+                    threads=min(threads, row_count),
+                ))
+        if execution.total_concurrency is not None and ranges:
+            budget = min(effective, execution.total_concurrency)
+            base, extra = divmod(budget, len(ranges))
+            ranges = [ProcessRange(
+                index=item.index, row_start=item.row_start,
+                row_count=item.row_count,
+                threads=min(item.row_count, base + (1 if index < extra else 0)),
+            ) for index, item in enumerate(ranges)]
         actual_threads = sum(item.threads for item in ranges)
         return LegacyRunPlan(
             effective_total=effective,

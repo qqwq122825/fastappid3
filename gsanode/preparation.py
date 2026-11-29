@@ -440,6 +440,9 @@ class IndexedLocalFileSource(AccountSource):
         self.checkpoints = [tuple(item) for item in self.metadata["checkpoints"]]
         self._checkpoint_rows = [item[0] for item in self.checkpoints]
         self.max_record_bytes = int(self.metadata["max_record_bytes"])
+        self.last_read_bytes = 0
+        self.last_seek_offset = 0
+        self.last_end_offset = 0
         self._assert_unchanged()
 
     def _assert_unchanged(self) -> None:
@@ -461,23 +464,36 @@ class IndexedLocalFileSource(AccountSource):
         stop = min(self.total, start + count)
         checkpoint_index = max(0, bisect_right(self._checkpoint_rows, start) - 1)
         row_id, offset = self.checkpoints[checkpoint_index]
+        self.last_seek_offset = int(offset)
+        self.last_read_bytes = 0
+        self.last_end_offset = int(offset)
         physical_first = offset == 0
-        with self.path.open("rb") as handle:
-            for line in _iter_binary_lines(
-                    handle, self.max_record_bytes, start_offset=offset):
-                if line.oversized:
+        read_bytes = 0
+        def account_chunk(chunk: bytes) -> None:
+            nonlocal read_bytes
+            read_bytes += len(chunk)
+            self.last_read_bytes = read_bytes
+        try:
+            with self.path.open("rb") as handle:
+                for line in _iter_binary_lines(
+                        handle, self.max_record_bytes, start_offset=offset,
+                        on_chunk=account_chunk):
+                    self.last_end_offset = int(line.end)
+                    if line.oversized:
+                        physical_first = False
+                        continue
+                    parsed, error = parse_account(
+                        line.payload or b"", first_physical_line=physical_first)
                     physical_first = False
-                    continue
-                parsed, error = parse_account(
-                    line.payload or b"", first_physical_line=physical_first)
-                physical_first = False
-                if error:
-                    continue
-                if row_id >= stop:
-                    break
-                if row_id >= start:
-                    yield AccountRecord(row_id, parsed[0], parsed[1])
-                row_id += 1
+                    if error:
+                        continue
+                    if row_id >= stop:
+                        break
+                    if row_id >= start:
+                        yield AccountRecord(row_id, parsed[0], parsed[1])
+                    row_id += 1
+        finally:
+            self.last_read_bytes = read_bytes
         if row_id < stop:
             raise SourceChangedError(
                 f"prepared source ended at row {row_id}, expected {stop}")

@@ -48,15 +48,29 @@ def count_accounts(path, source_index=''):
 def build_jobs(args, total):
     # Task 1 routes range planning through the shared TaskRunner while keeping
     # every legacy CLI semantic unchanged.  Task 2 replaces only the source.
-    spec = TaskSpec.from_legacy_local(
-        getattr(args, 'accounts', None) or '<legacy-accounts>',
-        processes=max(1, int(args.processes or 1)),
-        per_process_threads=max(1, int(args.threads or 1)),
-        limit=max(0, int(args.limit or 0)),
-        offset=max(0, int(args.offset or 0)),
-    )
+    processes = int(args.processes or 0)
+    threads = int(args.threads or 0)
+    limit = int(args.limit or 0)
+    offset = int(args.offset or 0)
+    total_concurrency = int(getattr(args, 'total_concurrency', 0) or 0)
+    if processes < 1 or threads < 1:
+        raise ValueError('processes and threads must be >= 1')
+    if limit < 0 or offset < 0 or total_concurrency < 0:
+        raise ValueError('limit, offset and total_concurrency must be >= 0')
+    common = {
+        'processes': processes, 'limit': limit, 'offset': offset,
+    }
+    if total_concurrency:
+        spec = TaskSpec.from_stream_local(
+            getattr(args, 'accounts', None) or '<stream-accounts>',
+            total_concurrency=total_concurrency, **common)
+    else:
+        spec = TaskSpec.from_legacy_local(
+            getattr(args, 'accounts', None) or '<legacy-accounts>',
+            per_process_threads=threads, **common)
     plan = TaskRunner(spec).plan_worker_ranges(total)
     jobs = []
+    slot_cursor = int(args.slot_base)
     for item in plan.ranges:
         index = item.index
         result_prefix = str(getattr(args, 'result_prefix', '') or '').strip()
@@ -67,10 +81,11 @@ def build_jobs(args, total):
             'offset': item.row_start,
             'limit': item.row_count,
             'threads': item.threads,
-            'slot_base': args.slot_base + index * args.threads,
+            'slot_base': slot_cursor,
             'out': result_path,
             'live': os.path.join(DATA, f'live-p{index}.json'),
         })
+        slot_cursor += item.threads
     return jobs
 
 
@@ -94,6 +109,7 @@ def spawn(args, jobs):
                '--threads', str(job['threads']),
                '--offset', str(job['offset']),
                '--limit', str(job['limit']),
+               '--source-index', str(args.source_index or ''),
                '--slot-base', str(job['slot_base']),
                '--device-root', args.device_root,
                '--device-slots', (','.join(map(str, job['device_slots'])) or '-'),
@@ -368,6 +384,9 @@ def main():
     ap.add_argument('--api', default=proxy_api_default(), help='代理接口，含 {num} 占位符')
     ap.add_argument('--processes', type=int, default=4)
     ap.add_argument('--threads', type=int, default=500, help='每进程并发线程数')
+    ap.add_argument('--total-concurrency', type=int, default=0,
+                    dest='total_concurrency',
+                    help='新范围路径的节点总并发；0=保持旧的每进程语义')
     ap.add_argument('--limit', type=int, default=0, help='总条数，0=全部')
     ap.add_argument('--offset', type=int, default=0)
     ap.add_argument('--result-prefix', default='', dest='result_prefix',

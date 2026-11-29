@@ -659,7 +659,8 @@ class ErrorReportingTest(unittest.TestCase):
         launch = source[source.index('worker_start_gate.set()'):
                         source.index('first_result.set()', source.index(
                             'worker_start_gate.set()'))]
-        self.assertIn("results['done'] >= len(rows)", launch)
+        self.assertIn("results['done'] >= row_count", launch)
+        self.assertIn('task_queue.finished()', launch)
         self.assertIn('join_deadline = time.monotonic() + 2.0', launch)
         self.assertNotIn('for thread in threads:\n        thread.join()\n', launch)
 
