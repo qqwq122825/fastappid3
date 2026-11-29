@@ -1,0 +1,21 @@
+# Target lock: CPython 3.13 / Linux x86_64 / manylinux_2_17.
+# Resolved from requirements.txt on 2026-11-29. Re-resolve in CI when inputs change.
+aiohappyeyeballs==2.7.1
+aiohttp==3.14.5
+aiohttp-socks==0.12.0
+aiosignal==1.4.0
+attrs==26.1.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+frozenlist==1.8.0
+gmpy2==2.3.2
+idna==3.20
+multidict==7.2.1
+portalocker==4.4.2
+propcache==0.5.4
+PySocks==1.7.1
+python-socks==2.8.2
+requests==2.34.2
+urllib3==2.8.0
+websockets==17.4
+yarl==1.25.1

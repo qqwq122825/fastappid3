@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "synthetic_only": true,
+  "allowed_test_hosts": ["127.0.0.1", "::1", "localhost"],
+  "memory_budget_bytes": 1073741824,
+  "outbox_budget_bytes": 2147483648,
+  "stop_deadline_seconds": 10,
+  "ui_p95_limit_ms": 500,
+  "rate_limit_requests_per_second": 10000,
+  "max_record_bytes": 65536,
+  "ready_queue_max_records": 8192,
+  "pipeline_max_records": 16384,
+  "pipeline_max_bytes": 67108864
+}
