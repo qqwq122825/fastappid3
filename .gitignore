@@ -29,3 +29,12 @@ conf.json
 test_iplist.py
 test_proxy_google.py
 web-1proc.py
+
+# 本地大文件压测与验证工件（不得推送到 Git）
+/loop_1G.txt
+/gen_1g.py
+/VERIFICATION.txt
+/*完善方案-*/
+*.byte-plan.json
+windows-startup.log
+windows-server-startup.log
