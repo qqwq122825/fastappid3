@@ -48,12 +48,13 @@ TASK_STATE = os.path.join(HERE, 'data', 'task-process.json')
 TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-simple')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.11.30.1'
+APP_VERSION = '2026.11.30.2'
 LOCAL_FILE_ACCESS = os.environ.get('GSA_LOCAL_FILE_ACCESS', '').strip().lower() in (
     '1', 'true', 'yes', 'on')
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
 MAX_JSON_BYTES = 64 * 1024 * 1024
 INLINE_PREPARATION_BYTES = 8 * 1024 * 1024
+BYTE_STREAM_THRESHOLD_BYTES = 64 * 1024 * 1024
 
 
 NUM_RE = re.compile(r'([?&]num=)\d+')
@@ -301,6 +302,28 @@ def _persistent_account_path(path):
     return None
 
 
+def _use_byte_stream(path):
+    """Direct local files and large cached uploads bypass full preparation."""
+    if not path or not os.path.isfile(path):
+        return False
+    if _account_file_id(path) == '__local__':
+        return True
+    try:
+        return os.path.getsize(path) >= BYTE_STREAM_THRESHOLD_BYTES
+    except OSError:
+        return False
+
+
+def _byte_stream_info(path):
+    stat = os.stat(path)
+    return {
+        'path': os.path.realpath(path), 'name': os.path.basename(path),
+        'size': int(stat.st_size), 'total': 0, 'valid_total': 0,
+        'format_error': 0, 'source_state': 'ready', 'byte_stream': True,
+        'summary': '字节分片流式读取；开始后边读取边校验',
+    }
+
+
 def _remember_accounts(path):
     """记住最后一次上传，web 服务重启后仍能找到。"""
     path = _persistent_account_path(path)
@@ -414,13 +437,14 @@ def select_account_file(file_id):
     STATE['pending_accounts'] = None
     STATE['take_pending'] = False
     _remember_accounts(path)
-    info = dict(analyse_accounts(path, wait=False))
+    info = (_byte_stream_info(path) if _use_byte_stream(path) else
+            dict(analyse_accounts(path, wait=False)))
     info.update(selected=True, file_id=_account_file_id(path))
     return info
 
 
 def select_local_account_path(path):
-    """本地 Windows 模式直接引用 txt，不上传、不复制。"""
+    """本地 Windows 模式直接引用 txt，不上传、不复制、不预扫描。"""
     if not LOCAL_FILE_ACCESS:
         return {'error': '只有 127.0.0.1 本地启动模式支持直接读取路径'}
     if is_running():
@@ -435,7 +459,8 @@ def select_local_account_path(path):
     STATE['pending_accounts'] = None
     STATE['take_pending'] = False
     _remember_accounts(real)
-    info = dict(analyse_accounts(real, wait=False))
+    info = _byte_stream_info(real)
+    info['summary'] = '本地字节分片直读；开始后边读取边校验'
     info.update(selected=True, file_id='__local__', local_path=True)
     return info
 
@@ -1399,6 +1424,10 @@ def _expected_total(record):
     total = int(record.get('total') or STATE.get('total') or 0)
     if total:
         return total
+    if record.get('byte_stream') or STATE.get('byte_stream'):
+        # Full byte-stream totals are unknown until every shard reaches its
+        # durable read end.  Never trigger a fallback source scan here.
+        return int(record.get('limit') or STATE.get('limit') or 0)
     accounts = record.get('accounts') or STATE.get('accounts')
     analysed = analyse_accounts(accounts, wait=False)
     available = (max(0, int(analysed.get('valid_total') or 0))
@@ -1582,21 +1611,26 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     flow_timeout = max(1.0, float(timeout or 20.0))
     anisette_timeout = flow_timeout
     limit = max(0, int(limit or 0))
-    account_info = analyse_accounts(accounts, wait=False)
-    if account_info.get('preparing'):
-        progress = _SOURCE_PREPARATION.progress(accounts) or {}
-        return {
-            'error': '账号文件正在准备索引，完成后再开始',
-            'preparing': True,
-            'processed': int(progress.get('bytes_done') or 0),
-            'process_total': int(progress.get('bytes_total') or os.path.getsize(accounts)),
-        }
-    if account_info.get('error'):
-        return account_info
-    prepared = _SOURCE_PREPARATION.lookup(accounts)
-    if prepared is None:
-        return {'error': '账号文件准备结果未就绪'}
-    account_total = max(0, int(account_info.get('valid_total') or 0))
+    byte_stream = _use_byte_stream(accounts)
+    prepared = None
+    if byte_stream:
+        account_total = 0
+    else:
+        account_info = analyse_accounts(accounts, wait=False)
+        if account_info.get('preparing'):
+            progress = _SOURCE_PREPARATION.progress(accounts) or {}
+            return {
+                'error': '账号文件正在准备索引，完成后再开始',
+                'preparing': True,
+                'processed': int(progress.get('bytes_done') or 0),
+                'process_total': int(progress.get('bytes_total') or os.path.getsize(accounts)),
+            }
+        if account_info.get('error'):
+            return account_info
+        prepared = _SOURCE_PREPARATION.lookup(accounts)
+        if prepared is None:
+            return {'error': '账号文件准备结果未就绪'}
+        account_total = max(0, int(account_info.get('valid_total') or 0))
     os.makedirs(os.path.dirname(LIVE), exist_ok=True)
     processes = max(1, min(int(processes or 1), 64))
     requested_total = max(1, min(
@@ -1611,13 +1645,23 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
             'anisette_proxy': bool(anisette_proxy),
             'device_max_uses': max(0, int(device_max_uses or 0)),
         })
-    run_plan = TaskRunner(task_spec).plan_web_start(account_total)
-    total = run_plan.effective_total
-    processes = run_plan.process_count
-    threads = run_plan.per_process_threads
-    actual_total_threads = run_plan.total_threads
-    if total <= 0 or processes <= 0 or actual_total_threads <= 0:
-        return {'error': '账号文件没有可执行记录'}
+    if byte_stream:
+        # No pre-count is allowed on a direct local file.  The immutable byte
+        # planner assigns exact ranges and exact thread totals in run_mp.
+        actual_total_threads = requested_total
+        processes = (1 if limit else
+                     min(processes, actual_total_threads,
+                         max(1, os.path.getsize(accounts))))
+        threads = ((actual_total_threads + processes - 1) // processes)
+        total = limit
+    else:
+        run_plan = TaskRunner(task_spec).plan_web_start(account_total)
+        total = run_plan.effective_total
+        processes = run_plan.process_count
+        threads = run_plan.per_process_threads
+        actual_total_threads = run_plan.total_threads
+        if total <= 0 or processes <= 0 or actual_total_threads <= 0:
+            return {'error': '账号文件没有可执行记录'}
     _reset_run_artifacts(processes)
     run_out = os.path.join(HERE, 'data', f'run-{int(time.time())}.jsonl')
     STATE['run_out'] = run_out
@@ -1634,7 +1678,9 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         'total_threads': actual_total_threads,
         'by_status': {}, 'recent': [], 'finished': False,
         'startup': {
-            'phase': 'device_scan', 'message': '已接收任务，正在读取设备池',
+            'phase': 'device_scan',
+            'message': ('已接收本地文件，字节分片后立即边读边校验'
+                        if byte_stream else '已接收任务，正在读取设备池'),
             'process_ready': 0, 'process_total': processes,
             'device_discovered': discovered_devices,
             'device_loaded': 0, 'device_ready': 0,
@@ -1649,7 +1695,33 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     with open(live_tmp, 'w', encoding='utf-8') as handle:
         json.dump(initial_live, handle, ensure_ascii=False)
     os.replace(live_tmp, LIVE)
-    if processes > 1:
+    if byte_stream:
+        cmd = [PYTHON, os.path.join(HERE, 'run_mp.py'),
+               '--accounts', accounts, '--processes', str(processes),
+               '--threads', str(threads), '--result-prefix', run_out[:-6],
+               '--total-concurrency', str(actual_total_threads),
+               '--byte-stream', '--byte-task-id', os.path.basename(run_out[:-6]),
+               '--limit', str(limit)]
+        api = proxy_api()
+        if not api:
+            return {'error': '没有代理接口：请设置环境变量 GSA_PROXY_API 或写 secrets.json'}
+        cmd += ['--api', api]
+        if verify_web:
+            cmd.append('--verify-web')
+        cmd += ['--per-ip', str(per_ip), '--ip-ttl', str(ip_ttl),
+                '--otp-reuse', str(max(0, min(50, int(otp_reuse or 0)))),
+                '--timeout', str(flow_timeout), '--retry', str(retry),
+                '--anisette-timeout', str(flow_timeout),
+                '--register-timeout', str(flow_timeout),
+                '--web-timeout', str(flow_timeout),
+                '--device-max-uses', str(max(0, int(device_max_uses or 0)))]
+        if anisette_workers:
+            cmd += ['--anisette-workers', str(anisette_workers)]
+        if no_register:
+            cmd.append('--no-register')
+        if anisette_proxy:
+            cmd.append('--anisette-proxy')
+    elif processes > 1:
         # 多进程分配账号与设备槽位；每个子进程内使用简单线程。
         cmd = [PYTHON, os.path.join(HERE, 'run_mp.py'),
                '--accounts', accounts, '--processes', str(processes),
@@ -1716,7 +1788,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         log.close()
     STATE.update(proc=proc, accounts=accounts, threads=threads, limit=limit,
                  total=total, processes=processes, started=time.time(),
-                 pending_accounts=None)
+                 pending_accounts=None, byte_stream=byte_stream)
     if IS_WINDOWS:
         pgid = proc.pid
     else:
@@ -1729,6 +1801,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         'platform': sys.platform,
         'accounts': accounts, 'threads': threads, 'limit': limit, 'total': total,
         'processes': processes, 'started': STATE['started'],
+        'byte_stream': byte_stream,
         'started_at': STATE['started_at'], 'run_out': STATE['run_out'],
     })
     try:
@@ -1739,7 +1812,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         pass
     _TASK_HISTORY_CACHE.update(task_id='', signature=None, written_at=0.0)
     return {'ok': True, 'pid': proc.pid, 'threads': threads, 'processes': processes,
-            'limit': limit, 'total': total,
+            'limit': limit, 'total': total, 'byte_stream': byte_stream,
             'total_threads': actual_total_threads}
 
 
@@ -1880,7 +1953,7 @@ _UPLOAD_WORKERS_LOCK = threading.Lock()
 
 
 def _finish_uploaded_path(path, progress=None):
-    """Select a completed upload, analyse it, and return account metadata."""
+    """Select a completed upload; large TXT files become stream-ready at once."""
     with _LOCK:
         if is_running():
             STATE['pending_accounts'] = path
@@ -1891,7 +1964,8 @@ def _finish_uploaded_path(path, progress=None):
             STATE['take_pending'] = False
         _remember_accounts(path)
         _ACCOUNT_CACHE.clear()
-    info = dict(analyse_accounts(path, progress=progress))
+    info = (_byte_stream_info(path) if _use_byte_stream(path) else
+            dict(analyse_accounts(path, progress=progress)))
     info['uploaded'] = True
     return info
 
@@ -1907,15 +1981,19 @@ def _process_upload_session(upload_id):
         current = session_record(UPLOAD_DIR, upload_id)
         size = os.path.getsize(path)
         stage_reads = dict(current.get('stage_reads') or {})
+        stream_ready = _use_byte_stream(path)
         update_session(UPLOAD_DIR, upload_id, phase='preparing', processed=0,
-                       process_total=size, message='正在准备账号索引',
+                       process_total=size,
+                       message=('正在发布字节分片任务源' if stream_ready
+                                else '正在准备账号索引'),
                        stage_reads=stage_reads)
 
         def progress(done, total):
             stage_reads['preparation'] = done
             update_session(UPLOAD_DIR, upload_id, phase='preparing',
                            processed=done, process_total=total,
-                           message='正在准备账号索引',
+                           message=('正在发布字节分片任务源' if stream_ready
+                                    else '正在准备账号索引'),
                            stage_reads=dict(stage_reads))
 
         result = _finish_uploaded_path(path, progress=progress)
@@ -3428,8 +3506,9 @@ function uploadPart(uploadId, offset, blob, onProgress){
 function renderAccounts(a){
   if(!a || a.error){ $('accInfo').textContent = a ? a.error : ''; return; }
   $('accName').textContent = a.name || '';
-  $('accInfo').textContent = `${num(a.total)} 条`
-    + (a.format_error ? ` · 格式异常 ${a.format_error}` : '');
+  $('accInfo').textContent = a.byte_stream
+    ? `字节分片流式就绪 · ${(Number(a.size||0)/1073741824).toFixed(2)} GB · 无需预扫描索引`
+    : `${num(a.total)} 条` + (a.format_error ? ` · 格式异常 ${a.format_error}` : '');
 }
 
 let accountHistoryFiles = [];
@@ -3515,7 +3594,7 @@ $('useLocalFile').addEventListener('click', async () => {
   shownAccounts = result.path || path;
   renderAccounts(result);
   $('accInfo').style.color='var(--green)';
-  $('hint').textContent='已直接使用本地文件，未上传、未复制';
+  $('hint').textContent='已直接使用本地文件：未上传、未复制、未建立全量索引';
   $('hint').style.color='var(--green)';
   await loadAccountHistory();
 });

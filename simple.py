@@ -425,6 +425,100 @@ def open_account_rows(path, source_index='', offset=0, limit=0):
     return rows, len(legacy_rows), None, 'legacy_loaded'
 
 
+def open_byte_account_rows(path, plan_path, shard_id, out_path, task_id='',
+                           limit=0, max_line_bytes=64 * 1024):
+    """Open one immutable byte shard without counting or indexing the source.
+
+    Every physical line is admitted so the byte ledger can advance one
+    continuous durable prefix.  Only ``valid`` records reach Apple; empty,
+    invalid and oversized records are committed as bounded skip facts.
+    """
+    from gsanode import (ByteRangeAccountSource, ByteResultLedger,
+                         ByteShardPlan, LineKind, align_line_start)
+    plan = ByteShardPlan.load(plan_path)
+    plan.source.verify()
+    shard_id = int(shard_id)
+    try:
+        shard = next(item for item in plan.shards if item.shard_id == shard_id)
+    except StopIteration as exc:
+        raise ValueError(f'byte shard {shard_id} is not in the fixed plan') from exc
+    if os.path.realpath(path) != os.path.realpath(plan.source.path):
+        raise ValueError('byte plan source differs from --accounts')
+    with open(path, 'rb') as handle:
+        aligned_start = align_line_start(
+            handle, shard.range_start, plan.source.size)
+    route = 'prefix' if int(limit or 0) else 'full'
+    manifest = {
+        'task_id': str(task_id or os.path.basename(out_path)),
+        'source_generation_id': plan.source.generation_id,
+        'fixed_plan_id': plan.fixed_plan_id,
+        'logical_shard_id': shard.shard_id,
+        'range_start': shard.range_start,
+        'range_end': shard.range_end,
+        'aligned_start': aligned_start,
+        'route': route,
+        'limit': int(limit or 0),
+        'durability': 'process',
+        'parser_version': plan.parser_version,
+        'boundary_rule_version': plan.boundary_rule_version,
+        'max_line_bytes': int(max_line_bytes),
+        'result_schema': 1,
+    }
+    out_path = str(out_path)
+    ledger = ByteResultLedger(
+        out_path + '.byte-ledger.sqlite3', jsonl_path=out_path,
+        manifest=manifest)
+    checkpoint = ledger.checkpoint()
+    state = {
+        'discovered_valid': int(checkpoint['retired_prefix_valid']),
+        'discovered_physical': int(checkpoint['retired_prefix_physical']),
+        'reader_exhausted': False,
+        'stop_reason': None,
+        'actual_next_line_offset': int(checkpoint['next_safe_offset']),
+        'actual_io_bytes': 0,
+        'source_size': plan.source.size,
+        'range_start': shard.range_start,
+        'range_end': shard.range_end,
+        'aligned_start': aligned_start,
+    }
+
+    def rows():
+        source = ByteRangeAccountSource(
+            path, int(checkpoint['next_safe_offset']), shard.range_end,
+            max_line_bytes=max_line_bytes, expected_identity=plan.source)
+        selected = int(checkpoint['retired_prefix_valid'])
+        try:
+            for line in source.iter_lines():
+                existing = ledger.has_terminal(line.line_start_offset)
+                if line.kind is LineKind.VALID:
+                    selected += 1
+                    state['discovered_valid'] = selected
+                state['discovered_physical'] += 1
+                state['actual_next_line_offset'] = line.next_line_start
+                meta = {
+                    'line_start_offset': line.line_start_offset,
+                    'next_line_start': line.next_line_start,
+                    'kind': line.kind.value,
+                    'content_bytes': line.content_bytes,
+                    'preview': line.preview,
+                    'detail': line.detail,
+                    'existing': existing,
+                }
+                yield (line.line_start_offset, line.account, line.password, meta)
+                if route == 'prefix' and selected >= int(limit):
+                    state['reader_exhausted'] = True
+                    state['stop_reason'] = 'limit_reached'
+                    return
+            state['reader_exhausted'] = True
+            state['stop_reason'] = source.stop_reason or 'file_eof'
+            state['actual_next_line_offset'] = max(
+                state['actual_next_line_offset'], source.aligned_start)
+        finally:
+            state['actual_io_bytes'] = source.actual_io_bytes
+
+    return rows(), ledger, checkpoint, state, shard.threads
+
+
 def proxy_alive(proxy, timeout=8.0):
     """探活：经 SOCKS5 打一次 GET，**必须用系统 CA 正常校验**。
 
@@ -857,6 +951,12 @@ def main():
     ap.add_argument('--accounts', default='/Users/xxx/Downloads/测试.txt')
     ap.add_argument('--source-index', default='', dest='source_index',
                     help='已发布的稀疏索引；按范围读取时不再全量加载文件')
+    ap.add_argument('--byte-plan', default='', dest='byte_plan',
+                    help='固定字节分片计划；启用后不上传、不计数、不建立账号索引')
+    ap.add_argument('--byte-shard', type=int, default=-1, dest='byte_shard')
+    ap.add_argument('--byte-task-id', default='', dest='byte_task_id')
+    ap.add_argument('--max-line-bytes', type=int, default=64 * 1024,
+                    dest='max_line_bytes')
     ap.add_argument('--api', default=proxy_api_default())
     ap.add_argument('--fastcheck', default='',
                     help='fastcheck 所在目录；留空则用包内自带的 fastcheck/')
@@ -991,29 +1091,50 @@ def main():
     publish_startup(device_loaded=loaded_devices, device_ready=loaded_devices)
 
     os.makedirs(os.path.dirname(args.out) or '.', exist_ok=True)
-    rows, row_count, source_reader, source_mode = open_account_rows(
-        args.accounts, args.source_index, args.offset, args.limit)
-    from gsanode import LocalResultLedger
-    if source_reader is not None:
-        source_identity = str(source_reader.metadata.get('source_sha256') or '')
+    byte_mode = bool(args.byte_plan)
+    byte_state = None
+    if byte_mode:
+        if args.byte_shard < 0:
+            ap.error('--byte-shard is required with --byte-plan')
+        rows, ledger, checkpoint, byte_state, planned_threads = \
+            open_byte_account_rows(
+                args.accounts, args.byte_plan, args.byte_shard, args.out,
+                task_id=args.byte_task_id, limit=args.limit,
+                max_line_bytes=args.max_line_bytes)
+        if int(planned_threads) != int(args.threads):
+            raise SystemExit('worker thread count differs from immutable byte plan')
+        source_reader = None
+        source_mode = 'byte_shard'
+        row_count = 0
+        resumed_done = int(checkpoint['durable_valid_terminal'])
+        resumed_status = dict(checkpoint.get('status_counts') or {})
+        remaining_count = max(1, int(args.threads))
     else:
-        stat = os.stat(args.accounts)
-        source_identity = f'{os.path.realpath(args.accounts)}:{stat.st_size}:{stat.st_mtime_ns}'
-    ledger = LocalResultLedger(
-        args.out + '.ledger.sqlite3', source_identity=source_identity,
-        row_start=max(0, int(args.offset)), row_count=row_count)
-    checkpoint = ledger.checkpoint()
-    resumed_done = int(checkpoint['committed'])
-    resumed_status = ledger.status_counts()
-    if resumed_done:
-        ledger.rebuild_jsonl(args.out)
-        rows = ledger.filter_uncommitted(rows)
-    remaining_count = max(0, row_count - resumed_done)
+        rows, row_count, source_reader, source_mode = open_account_rows(
+            args.accounts, args.source_index, args.offset, args.limit)
+        from gsanode import LocalResultLedger
+        if source_reader is not None:
+            source_identity = str(source_reader.metadata.get('source_sha256') or '')
+        else:
+            stat = os.stat(args.accounts)
+            source_identity = f'{os.path.realpath(args.accounts)}:{stat.st_size}:{stat.st_mtime_ns}'
+        ledger = LocalResultLedger(
+            args.out + '.ledger.sqlite3', source_identity=source_identity,
+            row_start=max(0, int(args.offset)), row_count=row_count)
+        checkpoint = ledger.checkpoint()
+        resumed_done = int(checkpoint['committed'])
+        resumed_status = ledger.status_counts()
+        if resumed_done:
+            ledger.rebuild_jsonl(args.out)
+            rows = ledger.filter_uncommitted(rows)
+        remaining_count = max(0, row_count - resumed_done)
     startup_device_target = min(remaining_count, max(1, args.threads))
     publish_startup(
         'proxy_fetch', '正在预热代理 IP', total=row_count,
         device_target=startup_device_target)
-    print(f'账号 {row_count} 条（offset={args.offset}）| 线程 {args.threads} '
+    source_label = ('字节分片（总数边读边发现）' if byte_mode
+                    else f'账号 {row_count} 条（offset={args.offset}）')
+    print(f'{source_label} | 线程 {args.threads} '
           f'| 本进程设备 {loaded_devices} 台 | 新槽位 {new_slot_start} '
           f'步长 {max(1, args.new_slot_step)} | SRP {SRP_MATH_BACKEND}')
     if nofile_limit is not None:
@@ -1080,7 +1201,10 @@ def main():
     sink_lock = threading.Lock()       # 结果落盘不占用状态锁
     info_gate = threading.Lock()       # 全进程只获取一次 anisette 客户端信息
     info_cache = {}
-    sink = open(args.out, 'a' if resumed_done else 'w', encoding='utf-8')
+    # ByteResultLedger owns and reconciles its JSONL projection.  Opening the
+    # same path here would create a second writer and break crash recovery.
+    sink = (None if byte_mode else
+            open(args.out, 'a' if resumed_done else 'w', encoding='utf-8'))
     result_queue_max = max(256, min(4096, active_workers * 2))
     result_events = queue.Queue(maxsize=result_queue_max)
     result_stop = object()
@@ -1200,22 +1324,26 @@ def main():
                 # SQLite is the resumable fact source. JSONL is a compatible
                 # projection and can be rebuilt from the ledger after a torn
                 # write. Admission is released only after both are durable.
+                persisted_batch = batch
                 ledger_state = ledger.commit_batch(
-                    event['ledger_row'] for event in batch)
-                with sink_lock:
-                    sink.write('\n'.join(event['line'] for event in batch) + '\n')
-                    sink.flush()
+                    event['ledger_row'] for event in persisted_batch)
+                if sink is not None:
+                    with sink_lock:
+                        sink.write('\n'.join(event['line'] for event in persisted_batch) + '\n')
+                        sink.flush()
                 with lock:
+                    batch = [event for event in persisted_batch
+                             if not event.get('_control')]
                     merge_result_events(results, batch)
                     results['checkpoint'] = ledger_state
                     if len(results['samples']) > SAMPLE_CAP:
                         del results['samples'][:-SAMPLE_CAP]
                 task_queue.complete_tickets(
-                    event['_scheduler_ticket'] for event in batch)
+                    event['_scheduler_ticket'] for event in persisted_batch)
                 stats_runtime['batches'] += 1
-                stats_runtime['events'] += len(batch)
+                stats_runtime['events'] += len(persisted_batch)
                 stats_runtime['max_batch'] = max(
-                    stats_runtime['max_batch'], len(batch))
+                    stats_runtime['max_batch'], len(persisted_batch))
                 stats_runtime['cpu'] = round(time.thread_time() - cpu0, 3)
                 first_result.set()
         except BaseException as exc:                              # noqa: BLE001
@@ -1322,6 +1450,11 @@ def main():
                 startup_snapshot.update(
                     phase='ready', message='代理和设备已就绪，正在启动工作线程')
             ms = None
+            dynamic_total = results['total']
+            if byte_mode:
+                dynamic_total = max(
+                    done, int(byte_state.get('discovered_valid') or 0))
+                results['total'] = dynamic_total
             payload = {
                 'started': time.strftime('%H:%M:%S', time.localtime(wall_started)),
                 'elapsed': round(elapsed, 1),
@@ -1364,9 +1497,16 @@ def main():
                     'seek_offset': source_reader.last_seek_offset,
                     'bytes': source_reader.last_read_bytes,
                     'end_offset': source_reader.last_end_offset,
-                } if source_reader is not None else {
-                    'mode': source_mode, 'row_count': row_count,
-                }),
+                } if source_reader is not None else (
+                    dict(byte_state, mode=source_mode,
+                         progress=(round(
+                             max(0, byte_state['actual_next_line_offset']
+                                 - byte_state['range_start']) /
+                             max(1, byte_state['range_end']
+                                 - byte_state['range_start']) * 100, 2)))
+                    if byte_mode else {
+                        'mode': source_mode, 'row_count': row_count,
+                    })),
                 'otp_fetch': results.get('otp_fetch', 0),
                 'device_ready': device_registered,  # 兼容旧页面/旧汇总器
                 'device_registered': device_registered,
@@ -1449,7 +1589,9 @@ def main():
                 proxy_api_calls=int(pool.get('api_calls') or 0))
             try:
                 write_startup_live(
-                    args.live, snapshot, total=row_count, threads=args.threads,
+                    args.live, snapshot,
+                    total=(int(byte_state.get('discovered_valid') or 0)
+                           if byte_mode else row_count), threads=args.threads,
                     accounts=args.accounts, elapsed=snapshot['elapsed'])
             except OSError:
                 pass
@@ -1829,7 +1971,26 @@ def main():
                         results['accounts_claimed'] += 1
                     with startup_runtime_lock:
                         startup_runtime['accounts_claimed'] += 1
-                source_row_id, email, password = task
+                source_row_id, email, password = task[:3]
+                source_meta = task[3] if len(task) > 3 else None
+                if (source_meta is not None and
+                        (source_meta.get('kind') != 'valid'
+                         or source_meta.get('existing'))):
+                    ledger_row = {
+                        key: source_meta.get(key) for key in (
+                            'line_start_offset', 'next_line_start', 'kind',
+                            'content_bytes', 'preview', 'detail')
+                    }
+                    if source_meta.get('kind') == 'valid':
+                        ledger_row['result'] = {
+                            'email': email, 'password': password,
+                            'status': 'replayed_existing'}
+                    publish_result_event({
+                        '_control': True, 'row': {}, 'line': '',
+                        'ledger_row': ledger_row,
+                    })
+                    mark_worker_stage(tid, 'idle')
+                    continue
                 context = retry_context or {}
                 proxy_entries = list(context.get('proxy_entries') or [])
                 entry = _proxy_host(proxy)
@@ -1898,9 +2059,8 @@ def main():
                                 'thread_cpu_ms': (previous_cpu_ms
                                                   + (time.thread_time() - cpu0) * 1000),
                             }
-                            task_queue.defer(
-                                (source_row_id, email, password), context,
-                                DELAYED_RETRY_SECONDS)
+                            task_queue.defer(task, context,
+                                             DELAYED_RETRY_SECONDS)
                             deferred_retry = True
                         elif kind is not None and attempts > args.retry:
                             retry_reason = why
@@ -1931,9 +2091,8 @@ def main():
                                 'thread_cpu_ms': (previous_cpu_ms
                                                   + (time.thread_time() - cpu0) * 1000),
                             }
-                            task_queue.defer(
-                                (source_row_id, email, password), context,
-                                DELAYED_RETRY_SECONDS)
+                            task_queue.defer(task, context,
+                                             DELAYED_RETRY_SECONDS)
                             deferred_retry = True
                 if deferred_retry:
                     # 不写结果、不增加 done；立即退出当前坏代理会话，
@@ -2040,9 +2199,8 @@ def main():
                                 'device_consumed': True,
                                 'device_meta': device_meta,
                             }
-                            task_queue.defer(
-                                (source_row_id, email, password), context,
-                                DELAYED_RETRY_SECONDS)
+                            task_queue.defer(task, context,
+                                             DELAYED_RETRY_SECONDS)
                             deferred_retry = True
                         else:
                             web_rotation_exhausted = True
@@ -2088,9 +2246,17 @@ def main():
                        'web_ms': round(web_ms, 1)}
                 line = json.dumps(row, ensure_ascii=False)
                 mark_worker_stage(tid, 'result_write')
+                ledger_row = dict(row, password=password)
+                if source_meta is not None:
+                    ledger_row = {
+                        key: source_meta.get(key) for key in (
+                            'line_start_offset', 'next_line_start', 'kind',
+                            'content_bytes', 'preview', 'detail')
+                    }
+                    ledger_row['result'] = dict(row, password=password)
                 publish_result_event({
                     'row': row, 'line': line,
-                    'ledger_row': dict(row, password=password),
+                    'ledger_row': ledger_row,
                     'final_status': final_status, 'raw_status': raw_status,
                     'thread_cpu': thread_cpu, 'chk_cpu': chk_cpu,
                     'bucket_cpu': bucket_cpu, 'otp_cpu': otp_cpu,
@@ -2200,8 +2366,9 @@ def main():
             task_queue.stop()
             break
         with lock:
-            all_results_written = (results['done'] >= row_count
-                                   and task_queue.finished())
+            all_results_written = (
+                task_queue.finished() if byte_mode else
+                (results['done'] >= row_count and task_queue.finished()))
         if all_results_written:
             stop.set()
             with device_pool_cv:
@@ -2226,13 +2393,34 @@ def main():
     stats_thread.join(timeout=10)
     merger_stuck = stats_thread.is_alive()
     wall = time.perf_counter() - started
-    sink.close()
+    if (byte_mode and not merger_stuck and not result_failure
+            and byte_state.get('reader_exhausted')):
+        read_event = {
+            'reader_exhausted': True,
+            'stop_reason': byte_state.get('stop_reason') or 'range_end',
+            'actual_next_line_offset': int(
+                byte_state.get('actual_next_line_offset') or 0),
+        }
+        if args.limit:
+            read_event.update(
+                selection_complete=True,
+                selection_end_offset=read_event['actual_next_line_offset'])
+        results['checkpoint'] = ledger.commit_batch(event=read_event)
+    if sink is not None:
+        sink.close()
     stop.set()
     live_thread.join(timeout=3)      # 必须等写线程退出，否则它会覆盖最终状态
     startup_thread.join(timeout=3)
     done_now = results['done']
-    expected_now = row_count
-    results['incomplete'] = max(0, expected_now - done_now)
+    final_checkpoint = ledger.checkpoint()
+    expected_now = (int(final_checkpoint['durable_valid_terminal'])
+                    if byte_mode else row_count)
+    complete_now = (bool(final_checkpoint.get('shard_done'))
+                    if byte_mode else done_now >= expected_now)
+    results['total'] = expected_now
+    results['expected'] = expected_now
+    results['incomplete'] = (0 if complete_now else
+                             max(0, expected_now - done_now))
     # The periodic writer may have emitted its last snapshot while workers
     # were still finishing.  Persist the authoritative final counters/rows.
     with lock:
@@ -2241,8 +2429,8 @@ def main():
         with open(args.live, encoding='utf-8') as handle:
             final = json.load(handle)
         # 状态必须由"实际完成数 vs 预期数"决定，不能无条件标完成
-        final['finished'] = results['incomplete'] == 0
-        final['status'] = 'complete' if results['incomplete'] == 0 else 'incomplete'
+        final['finished'] = complete_now
+        final['status'] = 'complete' if complete_now else 'incomplete'
         final['expected'] = expected_now
         final['done'] = done_now
         final.update(final_progress)
@@ -2258,13 +2446,13 @@ def main():
         final['register_error_types'] = dict(results['register_error_types'])
         final['worker_stages'] = worker_stage_snapshot()
         final['scheduler'] = task_queue.snapshot()
-        final['checkpoint'] = ledger.checkpoint()
+        final['checkpoint'] = final_checkpoint
         final['result_queue'] = {
             'size': result_events.qsize(), 'max': result_queue_max,
         }
         final['startup'] = dict(final.get('startup') or {},
-                                phase='complete' if results['incomplete'] == 0 else 'stopped',
-                                message='任务已完成' if results['incomplete'] == 0 else '任务未完整完成',
+                                phase='complete' if complete_now else 'stopped',
+                                message='任务已完成' if complete_now else '任务未完整完成',
                                 elapsed=round(wall, 1))
         with open(args.live, 'w', encoding='utf-8') as handle:
             json.dump(final, handle, ensure_ascii=False)

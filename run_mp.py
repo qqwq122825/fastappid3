@@ -26,7 +26,8 @@ if os.path.isdir(os.path.join(HERE, 'fastcheck')):
 from simple import (histogram_median, histogram_value_at, proxy_api_default,
                     write_startup_live)     # noqa: E402  凭据统一从 secrets/env 读
 from fastcheck.devices import registered_device_slots  # noqa: E402
-from gsanode import PreparationService, TaskRunner, TaskSpec  # noqa: E402
+from gsanode import (PreparationService, TaskRunner, TaskSpec,
+                     plan_byte_shards, prefix_plan)  # noqa: E402
 from platform_runtime import utf8_child_environment, venv_python  # noqa: E402
 PYTHON = venv_python(HERE)
 DATA = os.path.join(HERE, 'data')
@@ -89,6 +90,30 @@ def build_jobs(args, total):
     return jobs
 
 
+def build_byte_jobs(args, plan, plan_path):
+    """Map one immutable byte plan to process jobs without a source scan."""
+    jobs = []
+    slot_cursor = int(args.slot_base)
+    result_prefix = str(getattr(args, 'result_prefix', '') or '').strip()
+    for shard in plan.shards:
+        result_path = (f'{result_prefix}-p{shard.shard_id}.jsonl'
+                       if result_prefix else
+                       os.path.join(DATA, f'mp-p{shard.shard_id}.jsonl'))
+        jobs.append({
+            'index': shard.shard_id,
+            'offset': 0,
+            'limit': int(args.limit or 0),
+            'threads': shard.threads,
+            'slot_base': slot_cursor,
+            'out': result_path,
+            'live': os.path.join(DATA, f'live-p{shard.shard_id}.json'),
+            'byte_plan': plan_path,
+            'byte_shard': shard.shard_id,
+        })
+        slot_cursor += shard.threads
+    return jobs
+
+
 def assign_device_slots(jobs, persisted_slots, slot_base=0):
     """Evenly assign persisted devices and disjoint new-slot sequences."""
     slots = sorted({int(slot) for slot in persisted_slots if int(slot) > 0})
@@ -109,7 +134,6 @@ def spawn(args, jobs):
                '--threads', str(job['threads']),
                '--offset', str(job['offset']),
                '--limit', str(job['limit']),
-               '--source-index', str(args.source_index or ''),
                '--slot-base', str(job['slot_base']),
                '--device-root', args.device_root,
                '--device-slots', (','.join(map(str, job['device_slots'])) or '-'),
@@ -126,6 +150,14 @@ def spawn(args, jobs):
                '--web-timeout', str(args.web_timeout),
                '--device-max-uses', str(args.device_max_uses),
                '--api', args.api]
+        if job.get('byte_plan'):
+            cmd += ['--byte-plan', job['byte_plan'],
+                    '--byte-shard', str(job['byte_shard']),
+                    '--byte-task-id', str(args.byte_task_id or
+                                          os.path.basename(args.result_prefix or 'byte-task')),
+                    '--max-line-bytes', str(args.max_line_bytes)]
+        else:
+            cmd += ['--source-index', str(args.source_index or '')]
         if args.anisette_proxy:
             cmd.append('--anisette-proxy')
         cmd += ['--anisette-timeout', str(args.anisette_timeout)]
@@ -146,7 +178,10 @@ def spawn(args, jobs):
             log.close()
         job['proc'] = proc
         procs.append(job)
-        print(f'  进程 {job["index"]}: offset={job["offset"]} 条数={job["limit"]} '
+        range_label = (f'byte-shard={job["byte_shard"]}'
+                       if job.get('byte_plan') else
+                       f'offset={job["offset"]} 条数={job["limit"]}')
+        print(f'  进程 {job["index"]}: {range_label} '
               f'加载设备={len(job["device_slots"])} 新槽位={job["new_slot_start"]}'
               f'+{job["new_slot_step"]} pid={proc.pid}')
     return procs
@@ -177,6 +212,7 @@ def merge(jobs, started, expected_total=0, wall_started=None):
                 'startup': {'phase': 'complete', 'message': '没有待处理账号',
                             'process_ready': 0, 'process_total': 0}}
     done = total = 0
+    observed_total = 0
     cpu = 0.0
     proc_cpu = 0.0
     incomplete = 0
@@ -213,6 +249,7 @@ def merge(jobs, started, expected_total=0, wall_started=None):
             continue
         startup_rows.append(payload.get('startup') or {})
         done += payload.get('done') or 0
+        observed_total += payload.get('total') or 0
         cpu += payload.get('cpu_seconds') or 0
         proc_cpu += payload.get('proc_cpu_seconds') or 0
         incomplete += payload.get('incomplete') or 0
@@ -288,7 +325,8 @@ def merge(jobs, started, expected_total=0, wall_started=None):
             finished = False
     wall_started = wall_started or time.time()
     elapsed = time.monotonic() - started
-    total = expected_total or sum(j.get('limit') or 0 for j in jobs)
+    total = (expected_total or observed_total or
+             sum(j.get('limit') or 0 for j in jobs))
     recent.sort(key=lambda r: r.get('t') or 0)
     phase_priority = {
         'device_scan': 0, 'device_load': 1, 'spawning': 2,
@@ -400,6 +438,12 @@ def main():
                     help='Per-process JSONL prefix for this task')
     ap.add_argument('--source-index', default='', dest='source_index',
                     help='Published source metadata; avoids a second full count scan')
+    ap.add_argument('--byte-stream', action='store_true', dest='byte_stream',
+                    help='直接按固定字节分片执行；不计数、不建全量索引')
+    ap.add_argument('--byte-plan', default='', dest='byte_plan')
+    ap.add_argument('--byte-task-id', default='', dest='byte_task_id')
+    ap.add_argument('--max-line-bytes', type=int, default=64 * 1024,
+                    dest='max_line_bytes')
     ap.add_argument('--resume', action='store_true',
                     help='复用同一 result-prefix 的耐久账本继续未完范围')
     ap.add_argument('--slot-base', type=int, default=0, dest='slot_base')
@@ -447,8 +491,29 @@ def main():
                 except OSError:
                     pass
 
-    total = count_accounts(args.accounts, args.source_index)
-    jobs = build_jobs(args, total)
+    if args.byte_stream:
+        total_concurrency = int(args.total_concurrency or
+                                (args.processes * args.threads))
+        plan = (prefix_plan(args.accounts, total_concurrency)
+                if args.limit else
+                plan_byte_shards(args.accounts, processes=args.processes,
+                                 total_concurrency=total_concurrency))
+        plan_path = (args.byte_plan or
+                     (str(args.result_prefix or os.path.join(DATA, 'mp'))
+                      + '.byte-plan.json'))
+        if args.resume and os.path.exists(plan_path):
+            from gsanode import ByteShardPlan
+            existing = ByteShardPlan.load(plan_path)
+            if existing.fixed_plan_id != plan.fixed_plan_id:
+                raise SystemExit('源文件或字节分片计划已变化，不能继续旧任务')
+            plan = existing
+        else:
+            plan.save(plan_path)
+        total = int(args.limit or 0)
+        jobs = build_byte_jobs(args, plan, plan_path)
+    else:
+        total = count_accounts(args.accounts, args.source_index)
+        jobs = build_jobs(args, total)
     startup_started = time.monotonic()
     write_startup_live(
         LIVE, {
@@ -491,7 +556,8 @@ def main():
     if not jobs:
         raise SystemExit(f'没有可处理的账号：文件 {args.accounts} 在 offset={args.offset} '
                          f'之后没有记录（共 {total} 条）')
-    expected_total = sum(job['limit'] for job in jobs)
+    expected_total = (int(args.limit or 0) if args.byte_stream else
+                      sum(job['limit'] for job in jobs))
     procs = spawn(args, jobs)
 
     started = time.monotonic()
@@ -520,7 +586,8 @@ def main():
             os.replace(tmp, LIVE)
             if not alive:
                 # 不能只看"进程都退了"就标完成，还要 done == total
-                complete = payload['done'] >= payload['total'] > 0
+                complete = bool(payload.get('finished')) and \
+                    payload['done'] == payload['total']
                 payload['finished'] = complete
                 payload['status'] = 'complete' if complete else 'incomplete'
                 payload['incomplete'] = max(0, payload['total'] - payload['done'])
@@ -561,7 +628,8 @@ def main():
                 pass
 
     payload = merge(procs, started, expected_total, wall_started)   # 结束时重新汇总
-    complete = payload['done'] >= payload['total'] > 0
+    complete = bool(payload.get('finished')) and \
+        payload['done'] == payload['total']
     payload['finished'] = complete
     payload['status'] = 'complete' if complete else 'incomplete'
     payload['incomplete'] = max(0, payload['total'] - payload['done'])
