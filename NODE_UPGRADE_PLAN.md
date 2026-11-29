@@ -83,10 +83,15 @@ TaskRunner
 - Apple 原因分类；
 - 当前 JSONL 结果兼容格式。
 
-### 2.2 不改 Vue
+### 2.2 节点不改 Vue；总控使用 Vue
 
-当前原生 HTML/CSS/JavaScript 继续使用。千万级瓶颈位于账号读取、进程分片、
-结果存储和节点通信，不在 UI 框架。
+节点继续使用当前原生 HTML/CSS/JavaScript，只承担本地模式、应急观察、日志和
+停止操作。千万级瓶颈位于账号读取、进程分片、结果存储和节点通信，不在节点
+UI 框架。
+
+总控是独立产品，使用 Vue 3 + TypeScript + Vite + Pinia + Vue Router +
+Element Plus，实现文件、任务、节点、分片、结果、发布和权限管理。节点页面与
+总控页面不得共享业务状态代码；两端只共享协议 schema 和生成的客户端类型。
 
 ### 2.3 不迁移协程
 
@@ -376,23 +381,51 @@ NODE_TOKEN=<secret>
 
 ## 7. 文件服务器与分片（Task 7）
 
-推荐 S3 兼容对象存储：腾讯云 COS、S3 或 MinIO。总控不转发 40GB 数据，浏览器
-使用短期预签名 multipart URL 直传文件存储。
+第一版采用总控本地文件存储：40GB 原始文件上传并持久化到总控的数据盘。总控
+保存原始文件、标准化 TXT、稀疏行索引、分片清单和最终结果；节点不保存完整
+40GB 文件，只缓存当前领取的分片。
+
+后续可替换为 S3 兼容对象存储（腾讯云 COS、S3 或 MinIO）。使用对象存储时，
+浏览器通过短期预签名 multipart URL 直传，控制 API 不转发 40GB 数据。无论
+使用本地盘还是对象存储，上层统一调用 `StorageBackend`，任务协议不变。
 
 总控上传完成后流式验证和切分：
 
 ```text
 file-id/
+├── source.txt
+├── source.fidx
 ├── manifest.json
-├── shard-000001.txt.zst
-├── shard-000002.txt.zst
-└── ...
+├── shards/
+│   ├── shard-000001.txt.zst
+│   └── ...
+└── results/
+    ├── results.bin
+    ├── result-details.jsonl
+    └── summary.json
 ```
 
-每片建议 256MB～1GB 或 10万～50万条，必须以完整账号行为边界。
+每片建议 256MB～1GB 或 10万～50万条，必须以完整账号行为边界。40GB 文件分配
+给 8 个节点时，不固定切成 8 个 5GB 大片；建议先形成约 64 个逻辑分片，再由
+8 个节点动态领取。这样单节点慢、掉线或升级时只需回收少量未完成分片。
 
 节点只下载自己负责的分片，禁止每个节点都下载完整 40GB 文件。相同文件通过
 内容哈希去重，节点使用本地 LRU 缓存。
+
+每个分片必须携带全局行范围：
+
+```json
+{
+  "shard_id": "shard-000017",
+  "row_start": 8000000,
+  "row_count": 500000,
+  "sha256": "SHA256",
+  "size": 671088640
+}
+```
+
+节点内部的局部第 `n` 行结果必须转换为 `global_row_id = row_start + n`。总控以
+`task_id + global_row_id` 作为唯一键，因此可以安全重派分片并去重。
 
 存储接口：
 
@@ -419,7 +452,17 @@ class StorageBackend:
   "task_id": "TASK_ID",
   "node_id": "node-001",
   "batch_id": "node-001-000001",
-  "results": []
+  "results": [
+    {
+      "row_id": 8000123,
+      "status": "wrong_password",
+      "http": 200,
+      "business_code": "-22406",
+      "attempts": 2,
+      "elapsed_ms": 1380,
+      "detail_ref": null
+    }
+  ]
 }
 ```
 
@@ -430,10 +473,17 @@ class StorageBackend:
 - 网络恢复后继续上传；
 - 总控重复收到同一批次只确认，不重复计数；
 - 本地 JSONL 继续作为节点故障恢复账本；
-- 每条输入使用稳定键 `task_id + shard_id + row_number`；
+- 每条输入使用稳定键 `task_id + global_row_id`；
 - 默认采用“至少一次执行 + 总控幂等去重”，不追求脆弱的严格一次执行。
 
-千万级查询后续优先考虑 ClickHouse；只做归档和批量导出时可使用分片 Parquet。
+节点默认不回传账号和密码，只回传全局 `row_id`、分类、协议结果和必要诊断。
+总控保留原始 40GB 文件，通过稀疏索引把 `row_id` 映射回原始账号。分类导出时
+先排序目标 `row_id`，再顺序扫描源文件，禁止为几千万条结果做随机逐行读取。
+
+第一版总控结果存储可采用固定槽位 `results.bin` 加异常详情 JSONL；需要跨任务
+复杂查询后再接入 ClickHouse。任务、节点、分片租约、批次幂等和权限元数据存入
+PostgreSQL。节点仅使用 SQLite WAL 保存检查点和 outbox 元数据，结果批次正文
+保存在本地文件中。
 
 ---
 
@@ -703,4 +753,224 @@ Task 1 开始后继续复用同一套四角色路径，并在验证记录中追�
 6. Task 1 不得实现稀疏索引或 NodeAgent；
 7. 先建立接口并让旧流程通过接口运行；
 8. 完整测试、记录基线/修改/回滚后停止，等待进入 Task 2。
+
+---
+
+## 16. 单仓库结构与制品边界
+
+总控和节点放在同一个 Git 仓库，便于协议、版本和端到端测试保持一致，但必须
+构建成两个独立制品，禁止把总控依赖全部装到节点。
+
+推荐目录：
+
+```text
+repo/
+├── apps/
+│   ├── controller-api/       # FastAPI：任务、节点、文件、结果、发布
+│   ├── controller-web/       # Vue 3 总控页面
+│   └── node-web/             # 当前原生 HTML 节点页面
+├── packages/
+│   ├── protocol/             # TaskSpec、消息 schema、版本兼容规则
+│   ├── task-runner/          # Python 执行核心
+│   └── node-agent/           # managed 模式、心跳、下载、上报
+├── deploy/
+│   ├── controller/
+│   ├── node/
+│   └── systemd/
+├── migrations/
+│   ├── controller-postgres/
+│   └── node-sqlite/
+├── scripts/
+│   ├── build-controller.sh
+│   ├── build-node.sh
+│   └── make-release-manifest.py
+└── tests/
+    ├── unit/
+    ├── integration/
+    └── compatibility/
+```
+
+一个 Git tag 产生两个制品：
+
+```text
+controller-v1.4.0.tar.zst
+node-v1.4.0-linux-x86_64.tar.zst
+```
+
+发布清单示例：
+
+```json
+{
+  "release_id": "v1.4.0",
+  "git_commit": "COMMIT_SHA",
+  "protocol_min": 3,
+  "protocol_max": 4,
+  "controller": {
+    "url": ".../controller-v1.4.0.tar.zst",
+    "sha256": "SHA256"
+  },
+  "node": {
+    "url": ".../node-v1.4.0-linux-x86_64.tar.zst",
+    "sha256": "SHA256",
+    "signature": "SIGNATURE"
+  }
+}
+```
+
+总控与节点各自显示 Git commit、制品版本和协议版本。总控升级后必须继续兼容
+至少一个上一代节点协议，不能要求所有节点同一秒升级。
+
+---
+
+## 17. 节点批量更新方案
+
+### 17.1 生产节点不直接执行 `git pull`
+
+开发机可以从 Git 拉源码；生产节点不能收到命令后直接对 `main` 执行
+`git pull && restart`。裸 Git 更新存在以下问题：
+
+- `main` 不是不可变制品，同名版本可能得到不同代码；
+- 节点缺少依赖锁定、哈希校验和签名校验；
+- 半拉取、依赖安装失败或进程重启失败后难以自动回滚；
+- 所有节点同时访问 Git 会造成发布洪峰；
+- 节点需要 Git 凭据，扩大密钥暴露面。
+
+正确模型是：Git/CI 构建不可变节点包，总控只下发已批准的发布清单。节点通过
+HTTPS 从制品存储下载，并校验 SHA-256 和签名。
+
+### 17.2 独立 Node Updater
+
+节点业务进程不能替换自己的可执行文件。每台节点安装一个很小、稳定、独立的
+`node-updater` 服务，由 systemd 管理：
+
+```text
+node-agent（业务进程）
+   └─ 收到 UPGRADE_PREPARE，只负责排空任务并写入更新请求
+
+node-updater（独立服务）
+   ├─ 下载到 releases/<version>.partial
+   ├─ 校验大小、SHA-256、签名、平台和协议版本
+   ├─ 解包到 releases/<version>/
+   ├─ 执行离线自检
+   ├─ 原子切换 current 软链接
+   ├─ 重启 node-agent
+   ├─ 等待健康检查
+   └─ 失败时切回 previous 并再次重启
+```
+
+节点目录建议：
+
+```text
+/opt/id-node/
+├── current -> releases/v1.4.0
+├── previous -> releases/v1.3.2
+├── releases/
+├── shared/
+│   ├── config/
+│   ├── data/
+│   ├── cache/
+│   ├── outbox/
+│   └── logs/
+└── update-state.json
+```
+
+代码版本目录和任务数据目录必须分离。升级或回滚只能切换代码软链接，绝不能
+删除源分片、SQLite 检查点、outbox 或设备缓存。
+
+### 17.3 总控发布状态机
+
+```text
+DRAFT → VALIDATED → CANARY → ROLLING_OUT → COMPLETED
+                         └→ PAUSED / ROLLING_BACK / FAILED
+```
+
+单节点更新状态：
+
+```text
+PENDING → DRAINING → DOWNLOADING → VERIFYING → INSTALLING
+        → RESTARTING → HEALTHY
+        └→ ROLLED_BACK / FAILED
+```
+
+更新只允许在节点 `IDLE` 时安装。运行中的节点先停止领取新分片，完成或移交当前
+分片、刷盘 outbox、上报检查点后进入 `DRAINED`。除紧急安全更新外，不强杀正在
+执行的分片。
+
+### 17.4 灰度和批次
+
+默认发布策略：
+
+1. 先更新 1 台空闲节点；
+2. 健康观察 5～10 分钟并跑一份小型验收分片；
+3. 更新 10% 节点；
+4. 更新 25% 节点；
+5. 更新剩余节点，每批设置最大并行数；
+6. 任一批错误率、启动时间或结果一致性越过阈值时自动暂停。
+
+总控必须允许按节点标签、机房、CPU 架构和版本筛选发布范围。不得在同一批次
+把一个任务所依赖的全部节点同时排空。
+
+### 17.5 更新消息
+
+```json
+{
+  "type": "UPGRADE_PREPARE",
+  "release_id": "v1.4.0",
+  "artifact_url": "https://artifacts.example/node-v1.4.0-linux-x86_64.tar.zst",
+  "sha256": "SHA256",
+  "signature": "SIGNATURE",
+  "protocol_min": 3,
+  "protocol_max": 4,
+  "deadline": "2026-11-30T02:00:00+08:00"
+}
+```
+
+节点依次上报 `DRAINED`、下载进度、校验结果、安装结果、启动后的版本与健康状态。
+总控数据库保存每台节点每次升级的完整审计记录。
+
+### 17.6 兼容、迁移和回滚
+
+- 协议消息必须有 `schema_version`；未知字段忽略，缺失必填字段拒绝；
+- 总控在分配任务前检查节点 `protocol_min/max`、运行时能力和文件格式能力；
+- SQLite 迁移优先采用向前兼容的 additive migration；
+- 不可逆迁移必须延后到旧版本淘汰之后；
+- 健康检查至少验证 NodeAgent 心跳、TaskRunner 导入、SQLite、磁盘读写和结果
+  outbox；
+- 新版本在限定时间内未健康，updater 自动切换 `previous`；
+- 回滚后节点上报失败阶段、stderr 摘要、旧/新版本和回滚结果。
+
+所以后续日常流程是：开发者只合并一次同仓库代码，CI 生成总控和节点两个制品；
+先部署总控，再由总控对节点执行灰度更新。节点会自己下载并安装节点制品，但
+不会自己对 Git 仓库执行裸拉取。
+
+---
+
+## 18. 40GB 任务的总控—节点数据闭环
+
+标准流程：
+
+```text
+1. 用户把 40GB 文件上传到总控存储
+2. 总控标准化为 source.txt，生成 source.fidx 和 manifest
+3. 总控生成约 64 个逻辑分片，而不是固定 8 个 5GB 分片
+4. 8 个 READY 节点动态领取分片并下载到本地缓存
+5. 节点执行并批量回传 row_id + result
+6. 总控以 task_id + row_id 幂等落盘并实时聚合
+7. 节点完成后删除可回收分片缓存；总控继续保留原始文件和结果
+8. 查询或导出时，总控用 row_id 映射回 source.txt 中的账号
+```
+
+节点失败时，总控只回收其租约未确认的分片并分配给其他节点。已确认结果由唯一键
+去重；节点本地未确认批次继续保留在 outbox，恢复连接后可以再次提交。
+
+总控保留：
+
+- 原始/标准化 40GB 文件；
+- 稀疏索引和分片 manifest；
+- 每个分片的租约、检查点和完成状态；
+- 全部 `row_id → 分类/协议结果`；
+- 少量异常详情和审计日志。
+
+节点仅保留运行所需的分片、检查点和未确认 outbox。默认结果批次不包含账号密码，
+既减少网络流量，也避免凭据在节点和网络间重复扩散。
 
