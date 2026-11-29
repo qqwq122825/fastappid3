@@ -2,9 +2,20 @@
 setlocal
 cd /d "%~dp0"
 
+if exist ".venv\Scripts\python.exe" (
+  call ".venv\Scripts\python.exe" -c "import aiohttp,gmpy2,psutil,requests,websockets; print('Embedded Windows runtime ready:', gmpy2.version())"
+  if errorlevel 1 (
+    echo [ERROR] The embedded runtime is incomplete. Re-extract the full Release ZIP.
+    pause
+    exit /b 1
+  )
+  echo Setup complete. Run start-windows.bat.
+  exit /b 0
+)
+
 where py >nul 2>nul
 if errorlevel 1 (
-  echo [ERROR] Python Launcher not found. Install Python 3.15 x64 first.
+  echo [ERROR] Runtime not found. Download the complete Release ZIP, or install Python 3.15 x64.
   exit /b 1
 )
 
