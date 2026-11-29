@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import array
-import codecs
 import collections
 import hashlib
 import json
@@ -26,6 +25,9 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from upload_store import (MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES, UploadError,
+                          save_text, stream_text)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIVE = os.path.join(HERE, 'data', 'live.json')
 UPLOAD_DIR = os.path.join(HERE, 'data', 'uploads')
@@ -35,11 +37,9 @@ TASK_STATE = os.path.join(HERE, 'data', 'task-process.json')
 TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-simple')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.11.29.4'
-MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024
+APP_VERSION = '2026.11.29.5'
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
 MAX_JSON_BYTES = 64 * 1024 * 1024
-UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024
 
 
 NUM_RE = re.compile(r'([?&]num=)\d+')
@@ -2164,63 +2164,18 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({'error': 'unknown endpoint'})
 
     def _upload(self, payload):
-        name = os.path.basename(str(payload.get('name') or 'accounts.txt'))
-        content = payload.get('content')
-        if not isinstance(content, str) or not content.strip():
-            return {'error': '文件内容为空'}
-        os.makedirs(UPLOAD_DIR, exist_ok=True)
-        safe = ''.join(c for c in name if c.isalnum() or c in '._-') or 'accounts.txt'
-        path = os.path.join(UPLOAD_DIR, f'{int(time.time())}-{safe}')
-        with open(path, 'w', encoding='utf-8') as handle:
-            handle.write(content)
+        try:
+            path = save_text(UPLOAD_DIR, payload.get('name'), payload.get('content'))
+        except UploadError as exc:
+            return {'error': str(exc)}
         return self._finish_uploaded_path(path)
 
     def _upload_stream(self, name, length):
-        """Stream one UTF-8 account file to disk with bounded memory use."""
-        if length <= 0:
-            return {'error': '文件内容为空'}
-        os.makedirs(UPLOAD_DIR, exist_ok=True)
-        partial_dir = os.path.join(UPLOAD_DIR, '.partial')
-        os.makedirs(partial_dir, exist_ok=True)
-        name = os.path.basename(str(name or 'accounts.txt'))
-        safe = ''.join(c for c in name if c.isalnum() or c in '._-') or 'accounts.txt'
-        path = os.path.join(UPLOAD_DIR, f'{time.time_ns()}-{safe}')
-        temporary = os.path.join(
-            partial_dir, f'{time.time_ns()}-{os.getpid()}-{threading.get_ident()}.part')
-        decoder = codecs.getincrementaldecoder('utf-8-sig')('strict')
-        remaining = int(length)
-        has_content = False
+        """Delegate bounded-memory transport to the upload storage module."""
         try:
-            with open(temporary, 'w', encoding='utf-8', newline='') as handle:
-                while remaining:
-                    chunk = self.rfile.read(min(UPLOAD_CHUNK_BYTES, remaining))
-                    if not chunk:
-                        raise EOFError(
-                            f'上传中断：还差 {remaining} 字节，请重试')
-                    remaining -= len(chunk)
-                    text = decoder.decode(chunk, final=False)
-                    if not has_content and text.strip():
-                        has_content = True
-                    handle.write(text)
-                tail = decoder.decode(b'', final=True)
-                if not has_content and tail.strip():
-                    has_content = True
-                handle.write(tail)
-            if not has_content:
-                os.remove(temporary)
-                return {'error': '文件内容为空'}
-            os.replace(temporary, path)
-        except UnicodeDecodeError:
-            try:
-                os.remove(temporary)
-            except OSError:
-                pass
-            return {'error': '文件不是 UTF-8 文本，请转换编码后重试'}
-        except (EOFError, OSError) as exc:
-            try:
-                os.remove(temporary)
-            except OSError:
-                pass
+            path = stream_text(self.rfile, UPLOAD_DIR, name, length,
+                               chunk_size=UPLOAD_CHUNK_BYTES)
+        except UploadError as exc:
             return {'error': str(exc)}
         return self._finish_uploaded_path(path)
 

@@ -25,6 +25,8 @@ if _source:
 else:
     import web
 
+import upload_store
+
 
 def make_handler(path, payload=None, *, cookie=None, raw=None, length=None):
     handler = object.__new__(web.Handler)
@@ -300,7 +302,7 @@ class ConsoleRequestTests(unittest.TestCase):
             self.assertEqual(3, state['device_registered'])
             self.assertEqual(3, state['device_ready'])
             self.assertEqual(3, state['device_total'])
-            self.assertEqual('2026.11.29.4', state['version'])
+            self.assertEqual('2026.11.29.5', state['version'])
 
     def test_linux_process_group_cpu_sums_parent_and_children(self):
         parent = '1 (parent) S 0 77 0 0 0 0 0 0 0 0 200 100 0 0 0 0 0 0 0 0\n'
@@ -369,7 +371,7 @@ class ConsoleRequestTests(unittest.TestCase):
                  patch.object(web, 'STATE', state), \
                  patch.object(web, 'is_running', return_value=False), \
                  patch.object(web, 'UPLOAD_CHUNK_BYTES', 7), \
-                 patch.object(web.time, 'time_ns', return_value=1790000200000000000):
+                 patch.object(upload_store.time, 'time_ns', return_value=1790000200000000000):
                 result = handler._do_post()
             self.assertTrue(result['uploaded'])
             self.assertEqual(1, result['total'])
@@ -386,7 +388,7 @@ class ConsoleRequestTests(unittest.TestCase):
                                    raw=raw, length=len(raw) + 20)
             handler.headers.replace_header('Content-Type', 'application/octet-stream')
             with patch.object(web, 'UPLOAD_DIR', uploads), \
-                 patch.object(web.time, 'time_ns', return_value=1790000200000000000):
+                 patch.object(upload_store.time, 'time_ns', return_value=1790000200000000000):
                 result = handler._do_post()
             self.assertIn('上传中断', result['error'])
             residual = [os.path.join(root, name)
@@ -528,7 +530,7 @@ class ConsoleRequestTests(unittest.TestCase):
                  patch.object(web, 'ACCOUNT_STATE', state_file), \
                  patch.object(web, 'STATE', state), \
                  patch.object(web, 'is_running', return_value=False), \
-                 patch.object(web.time, 'time', return_value=1790000200):
+                 patch.object(upload_store.time, 'time', return_value=1790000200):
                 result = handler._upload({'name': 'batch.txt',
                                           'content': 'fixture@example.com----password\n'})
             self.assertTrue(result['uploaded'])
