@@ -6,15 +6,49 @@ Linux keeps its process-group implementation in :mod:`web`.  Windows uses
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 
 IS_WINDOWS = os.name == 'nt'
 CREATE_NEW_PROCESS_GROUP = getattr(
     subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x00000200)
+
+
+def atomic_json_replace(path, payload, *, replace_attempts=40):
+    """Publish JSON without exposing a partial file to concurrent readers.
+
+    Windows can transiently reject ``os.replace`` while antivirus, indexing or
+    another process holds the destination without delete sharing.  Use a
+    writer-unique temporary name and bounded retries; callers decide whether a
+    final PermissionError is fatal for their data class.
+    """
+    target = os.path.realpath(str(path))
+    os.makedirs(os.path.dirname(target) or '.', exist_ok=True)
+    temporary = (f'{target}.{os.getpid()}.{threading.get_ident()}.'
+                 f'{time.monotonic_ns()}.tmp')
+    try:
+        with open(temporary, 'w', encoding='utf-8') as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+            handle.flush()
+        attempts = max(1, int(replace_attempts))
+        for attempt in range(attempts):
+            try:
+                os.replace(temporary, target)
+                return
+            except PermissionError:
+                if attempt + 1 >= attempts:
+                    raise
+                time.sleep(min(0.1, 0.005 * (attempt + 1)))
+    finally:
+        try:
+            os.remove(temporary)
+        except FileNotFoundError:
+            pass
 
 
 def venv_python(base_dir, *, windows=IS_WINDOWS, fallback=None):

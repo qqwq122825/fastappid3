@@ -32,11 +32,13 @@ from upload_store import (MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_PART_BYTE
                           session_record, session_status, stream_text,
                           update_session)
 from gsanode import PreparationService, TaskRunner, TaskSpec
-from platform_runtime import (IS_WINDOWS, stop_windows_process_tree,
+from platform_runtime import (IS_WINDOWS, atomic_json_replace,
+                              stop_windows_process_tree,
                               task_popen_kwargs, utf8_child_environment,
                               venv_python, windows_pid_start_token,
                               windows_process_alive,
                               windows_process_tree_cpu_seconds)
+from successful_accounts import compact_successful_accounts
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIVE = os.path.join(HERE, 'data', 'live.json')
@@ -48,7 +50,7 @@ TASK_STATE = os.path.join(HERE, 'data', 'task-process.json')
 TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-simple')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.11.30.2'
+APP_VERSION = '2026.11.30.4'
 LOCAL_FILE_ACCESS = os.environ.get('GSA_LOCAL_FILE_ACCESS', '').strip().lower() in (
     '1', 'true', 'yes', 'on')
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
@@ -58,6 +60,30 @@ BYTE_STREAM_THRESHOLD_BYTES = 64 * 1024 * 1024
 
 
 NUM_RE = re.compile(r'([?&]num=)\d+')
+EXPORT_STATUS_LABELS = {
+    'all': '全部', 'valid': '密码正确',
+    'wrong_password': '密码错误', 'locked': '已锁定',
+    'security_lock': '安全锁定', 'not_active': '未激活',
+    'need_2fa': '双重验证', 'not_found': '不存在',
+    'timeout': '超时', 'other': '其他',
+    'duplicate_skipped': '同邮箱已跳过',
+}
+
+
+def export_filenames(want, fmt, exported_at):
+    """Return a safe header fallback and a Chinese browser download name."""
+    safe_status = re.sub(r'[^a-zA-Z0-9_-]', '_', want or 'all')[:80]
+    extension = 'csv' if fmt == 'csv' else 'txt'
+    kind_ascii = 'details' if fmt == 'csv' else 'accounts'
+    ascii_name = f'export-{kind_ascii}-{safe_status}-{exported_at}.{extension}'
+    label = EXPORT_STATUS_LABELS.get(str(want or 'all'), str(want or 'all'))
+    label = re.sub(r'[\\/:*?"<>|\r\n]+', '_', label)[:40] or '全部'
+    stamp = exported_at
+    if re.fullmatch(r'\d{8}-\d{6}', exported_at):
+        stamp = (f'{exported_at[0:4]}-{exported_at[4:6]}-{exported_at[6:8]}_'
+                 f'{exported_at[9:11]}-{exported_at[11:13]}-{exported_at[13:15]}')
+    kind = '明细' if fmt == 'csv' else '账号'
+    return ascii_name, f'{stamp}_{label}_{kind}.{extension}'
 
 
 def _read_text(path):
@@ -276,6 +302,10 @@ STATE = {
     'started_at': 0.0,      # 本轮开始的 epoch 秒
     'total': 0,             # 本轮预期总数，live.json 尚未生成时也可用
     'processes': 1,
+    'success_registry': '',
+    'cleanup_success': False,
+    'detected_stop_reason': '',
+    'last_process_exit_code': None,
 }
 _ACCOUNT_CACHE = {}
 _SOURCE_PREPARATION = PreparationService(SOURCE_INDEX_DIR)
@@ -737,9 +767,14 @@ def _clear_task_record():
 def _active_task_record():
     """Return the live task even after this web controller was restarted."""
     proc = STATE.get('proc')
-    if proc is not None and proc.poll() is None:
-        record = _read_task_record() or {'pid': proc.pid, 'pgid': proc.pid}
-        return record
+    if proc is not None:
+        exit_code = proc.poll()
+        if exit_code is None:
+            record = _read_task_record() or {'pid': proc.pid, 'pgid': proc.pid}
+            return record
+        STATE['last_process_exit_code'] = int(exit_code)
+        if int(exit_code) != 0:
+            STATE['detected_stop_reason'] = 'child_exit'
     record = _read_task_record()
     if not record:
         return None
@@ -748,18 +783,27 @@ def _active_task_record():
     except (KeyError, TypeError, ValueError):
         _clear_task_record()
         return None
+    # Hydrate cleanup provenance before testing liveness.  A controller that
+    # restarts after workers exit still needs the exact source/registry pair.
+    for key in ('accounts', 'threads', 'limit', 'total', 'processes',
+                'started', 'started_at', 'run_out', 'success_registry',
+                'cleanup_success'):
+        if key in record:
+            STATE[key] = record[key]
     if pid <= 1 or pgid <= 1 or not _group_alive(pgid):
+        if not STATE.get('detected_stop_reason'):
+            # No in-memory Popen means the controller restarted and found only
+            # a stale task record.  Do not invent an exit code or blame load.
+            STATE['detected_stop_reason'] = (
+                'previous_run_interrupted' if proc is None else 'process_exited')
         _clear_task_record()
         return None
     expected = record.get('pid_start')
     actual = _pid_start_token(pid)
     if expected and actual and expected != actual:
+        STATE['detected_stop_reason'] = 'previous_run_interrupted'
         _clear_task_record()
         return None
-    for key in ('accounts', 'threads', 'limit', 'total', 'processes',
-                'started', 'started_at', 'run_out'):
-        if key in record:
-            STATE[key] = record[key]
     return record
 
 
@@ -858,6 +902,7 @@ def _process_cpu_now(pid, pgid=None):
 
 
 _LIVE_CACHE = {'at': 0.0, 'data': None}
+_LIVE_STATE_LOCK = threading.Lock()
 _RESULT_PROGRESS = {}
 _RESULT_PROGRESS_LOCK = threading.Lock()
 _RESULT_RECENT_LIMIT = 500
@@ -871,42 +916,111 @@ def _ledger_path(result_path):
     return str(result_path) + '.ledger.sqlite3'
 
 
-def _ledger_result_page(paths, want, query, limit, page):
-    """Page process-owned SQLite ledgers without building global offsets."""
-    from gsanode import LocalResultLedger
-    ledgers = [LocalResultLedger.open_existing(_ledger_path(path))
-               for path in paths]
+def _byte_ledger_path(result_path):
+    return str(result_path) + '.byte-ledger.sqlite3'
+
+
+def _resolve_result_ledger(result_path):
+    """Return one unambiguous durable result source without opening a writer."""
+    dense = _ledger_path(result_path)
+    byte = _byte_ledger_path(result_path)
+    found = [('dense', dense)] if os.path.isfile(dense) else []
+    if os.path.isfile(byte):
+        found.append(('byte', byte))
+    if len(found) > 1:
+        raise RuntimeError('结果索引冲突：同时存在 dense 和 byte ledger')
+    return found[0] if found else None
+
+
+def _status_sql(want):
+    want = str(want or 'all')
+    if want == 'all':
+        return '', []
+    if want == 'other':
+        return ' AND status IN (?,?,?)', [
+            'undetermined', 'error', 'need_mac']
+    return ' AND status=?', [want]
+
+
+def _dense_result_page_existing(path, want, query, limit, skip):
+    """Read a dense ledger through a genuinely read-only SQLite connection."""
+    import sqlite3
+    from pathlib import Path
+    status_sql, params = _status_sql(want)
+    query = str(query or '').strip()
+    query_sql = ''
+    if query:
+        query_sql = ' AND email LIKE ?'
+        params.append('%' + query + '%')
+    db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro',
+                         uri=True, timeout=1)
     try:
-        counts = [ledger.page(want, query, 0)['total'] for ledger in ledgers]
-        total = sum(counts)
-        pages = max(1, (total + limit - 1) // limit)
-        page = min(max(1, int(page)), pages)
-        skip = (page - 1) * limit
-        rows = []
-        revisions = []
-        for ledger, count in zip(ledgers, counts):
-            snapshot = ledger.page(want, query, 0)
-            revisions.append(snapshot['revision'])
-            if skip >= count:
-                skip -= count
-                continue
-            take = min(limit - len(rows), count - skip)
-            if take > 0:
-                rows.extend(ledger.page(want, query, take, skip)['rows'])
-            skip = 0
-            if len(rows) >= limit:
-                break
-        for row in rows:
-            row.pop('password', None)
-        return {
-            'total': total, 'rows': rows, 'status': want, 'query': query,
-            'revision': '|'.join(revisions), 'incremental': True,
-            'page': page, 'pages': pages, 'has_prev': page > 1,
-            'has_next': page < pages, 'ledger': True,
-        }
+        total = db.execute(
+            'SELECT COUNT(*) FROM results WHERE 1=1' + status_sql + query_sql,
+            params).fetchone()[0]
+        rows = db.execute(
+            'SELECT row_id,status,email,payload FROM results WHERE 1=1' +
+            status_sql + query_sql +
+            ' ORDER BY row_id DESC LIMIT ? OFFSET ?',
+            (*params, int(limit), int(skip))).fetchall()
     finally:
-        for ledger in ledgers:
-            ledger.close()
+        db.close()
+    public = []
+    for row_id, status, email, payload in rows:
+        value = json.loads(payload)
+        value.pop('password', None)
+        value.setdefault('source_row_id', row_id)
+        value.setdefault('status', status)
+        value.setdefault('email', email)
+        public.append(value)
+    stat_result = os.stat(path)
+    return {'total': int(total), 'rows': public,
+            'revision': f'dense:{stat_result.st_mtime_ns}:{stat_result.st_size}'}
+
+
+def _result_ledger_page(descriptor, want, query, limit, skip):
+    kind, path = descriptor
+    if kind == 'dense':
+        return _dense_result_page_existing(path, want, query, limit, skip)
+    from gsanode import ByteResultLedger
+    page = ByteResultLedger.page_existing(
+        path, status=want, query=query, limit=max(1, int(limit)), skip=skip)
+    stat_result = os.stat(path)
+    page['revision'] = (
+        f'byte:{stat_result.st_mtime_ns}:{stat_result.st_size}')
+    return page
+
+
+def _ledger_result_page(paths, want, query, limit, page):
+    """Page dense and byte ledgers through bounded read-only projections."""
+    descriptors = [_resolve_result_ledger(path) for path in paths]
+    if any(item is None for item in descriptors):
+        raise RuntimeError('结果索引未就绪')
+    snapshots = [_result_ledger_page(item, want, query, 1, 0)
+                 for item in descriptors]
+    counts = [snapshot['total'] for snapshot in snapshots]
+    total = sum(counts)
+    pages = max(1, (total + limit - 1) // limit)
+    page = min(max(1, int(page)), pages)
+    skip = (page - 1) * limit
+    rows = []
+    for descriptor, count in zip(descriptors, counts):
+        if skip >= count:
+            skip -= count
+            continue
+        take = min(limit - len(rows), count - skip)
+        if take > 0:
+            rows.extend(_result_ledger_page(
+                descriptor, want, query, take, skip)['rows'])
+        skip = 0
+        if len(rows) >= limit:
+            break
+    return {
+        'total': total, 'rows': rows, 'status': want, 'query': query,
+        'revision': '|'.join(item['revision'] for item in snapshots),
+        'incremental': True, 'page': page, 'pages': pages,
+        'has_prev': page > 1, 'has_next': page < pages, 'ledger': True,
+    }
 
 
 def _result_progress(path):
@@ -1234,6 +1348,7 @@ def _sync_task_history(live):
     finished = bool(live.get('finished'))
     status = ('running' if running else
               'complete' if finished and str(live.get('status') or '') == 'complete' else
+              'stopped' if str(live.get('status') or '') == 'stopped' else
               'incomplete' if finished or int(live.get('done') or 0) else 'stopped')
     existing.update(
         updated_at=time.time(), total=int(live.get('total') or existing.get('total') or 0),
@@ -1243,9 +1358,15 @@ def _sync_task_history(live):
         processes=int(live.get('processes') or existing.get('processes') or 1),
         threads=int(live.get('threads') or existing.get('threads') or 1),
         total_threads=int(live.get('total_threads') or existing.get('total_threads') or 0),
+        stop_reason=str(live.get('stop_reason') or ''),
+        stop_message=str(live.get('stop_message') or ''),
+        stop_error=str(live.get('stop_error') or ''),
+        stop_exit_codes=list(live.get('stop_exit_codes') or []),
+        successful_cleanup=dict(live.get('successful_cleanup') or {}),
         version=str(live.get('version') or existing.get('version') or APP_VERSION))
     signature = json.dumps({key: existing.get(key) for key in (
-        'total', 'done', 'elapsed', 'status', 'by_status', 'processes', 'threads')},
+        'total', 'done', 'elapsed', 'status', 'stop_reason', 'by_status',
+        'processes', 'threads')},
         sort_keys=True, ensure_ascii=False)
     now = time.monotonic()
     with _TASK_HISTORY_LOCK:
@@ -1299,7 +1420,9 @@ def task_history(page=1, limit=20, query=''):
         item = {key: record.get(key) for key in (
             'id', 'started_at', 'updated_at', 'account_name', 'total', 'done',
             'processes', 'threads', 'total_threads', 'status', 'elapsed',
-            'by_status', 'version')}
+            'by_status', 'stop_reason', 'stop_message', 'stop_error',
+            'stop_exit_codes', 'successful_cleanup',
+            'version')}
         item['file_count'] = len(paths)
         item['bytes'] = sum(os.path.getsize(path) for path in paths)
         item['current'] = record.get('id') == current_id
@@ -1320,6 +1443,7 @@ def task_history(page=1, limit=20, query=''):
 
 def delete_task_history(task_id):
     """Delete one idle historical task and its result files."""
+    import glob
     task_id = str(task_id or '')
     if not _TASK_ID_RE.fullmatch(task_id):
         return {'error': '历史任务标识无效'}
@@ -1329,12 +1453,22 @@ def delete_task_history(task_id):
     paths = _task_result_sources(task_id)
     meta = _task_history_path(task_id)
     removed = 0
-    ledger_artifacts = []
+    data_dir = os.path.join(HERE, 'data')
+    artifacts = set(paths)
+    # Include orphaned byte/dense ledgers even if their JSONL projection is
+    # already gone.  The validated task id prevents arbitrary path expansion.
+    for pattern in (
+            task_id + '.jsonl*', task_id + '-p*.jsonl*',
+            task_id + '-successful-accounts.sqlite3*'):
+        artifacts.update(glob.glob(os.path.join(data_dir, pattern)))
     for path in paths:
-        ledger_artifacts.extend(
-            [_ledger_path(path), _ledger_path(path) + '-wal',
-             _ledger_path(path) + '-shm'])
-    for path in paths + ledger_artifacts + ([meta] if meta else []):
+        for ledger in (_ledger_path(path), _byte_ledger_path(path)):
+            artifacts.update((ledger, ledger + '-wal', ledger + '-shm',
+                              ledger + '.writer.lock'))
+        artifacts.add(path + '.writer.lock')
+    if meta:
+        artifacts.add(meta)
+    for path in sorted(artifacts):
         try:
             os.remove(path)
             removed += 1
@@ -1437,13 +1571,22 @@ def _expected_total(record):
 
 
 def live_state():
-    """0.5 秒内的重复请求直接给缓存，避免多标签页把读盘打满。"""
+    """Collapse concurrent dashboard polls into one disk snapshot.
+
+    ThreadingHTTPServer can receive the same one-second poll from several open
+    tabs at once.  Rechecking the cache under one lock prevents those requests
+    from serially rescanning the growing result files and timing each other out.
+    """
     now = time.monotonic()
-    if _LIVE_CACHE['data'] is not None and now - _LIVE_CACHE['at'] < 0.5:
+    if _LIVE_CACHE['data'] is not None and now - _LIVE_CACHE['at'] < 1.0:
         return _LIVE_CACHE['data']
-    data = _live_state_uncached()
-    _LIVE_CACHE.update(at=now, data=data)
-    return data
+    with _LIVE_STATE_LOCK:
+        now = time.monotonic()
+        if _LIVE_CACHE['data'] is not None and now - _LIVE_CACHE['at'] < 1.0:
+            return _LIVE_CACHE['data']
+        data = _live_state_uncached()
+        _LIVE_CACHE.update(at=time.monotonic(), data=data)
+        return data
 
 
 def _multiprocess_ip_pool(live, data_dir=None):
@@ -1485,6 +1628,73 @@ def _multiprocess_ip_pool(live, data_dir=None):
     pool['by_process'] = rows
     live['ip_pool'] = pool
     return live
+
+
+def stop_reason_message(reason, forced=False, exit_code=None, error=None):
+    """Translate a machine stop reason into the exact user-facing cause."""
+    reason = str(reason or '').strip()
+    if forced or reason == 'forced_kill':
+        return '用户手动停止；超时未退出，已强制结束'
+    if reason == 'user_manual_stop':
+        return '用户手动停止'
+    if reason == 'completed':
+        return '任务正常完成'
+    if reason == 'worker_incomplete':
+        return '工作进程提前退出，数据未全部处理'
+    if reason == 'child_exit':
+        suffix = f'，退出码 {exit_code}' if exit_code is not None else ''
+        return f'子进程异常退出{suffix}'
+    if reason == 'caught_error':
+        return f'捕获到错误：{str(error or "未知错误")[:500]}'
+    if reason == 'previous_run_interrupted':
+        return '上次运行中断，原因未知'
+    if reason.startswith('termination_signal:'):
+        return f'收到终止信号 {reason.split(":", 1)[1]}'
+    if reason == 'process_exited':
+        return '任务进程已退出，未收到完整结束状态'
+    return reason or '未知原因'
+
+
+def _finalize_success_cleanup(record=None):
+    """Compact only after the process group is gone; the registry is idempotent."""
+    record = record if isinstance(record, dict) else {}
+    accounts = record.get('accounts') or STATE.get('accounts')
+    registry = record.get('success_registry') or STATE.get('success_registry')
+    enabled = record.get('cleanup_success', STATE.get('cleanup_success', False))
+    if not enabled or not accounts or not registry:
+        return None
+    if not os.path.isfile(accounts) or not os.path.isfile(registry):
+        return None
+    try:
+        return compact_successful_accounts(accounts, registry)
+    except Exception as exc:                                      # noqa: BLE001
+        return {'ok': False, 'error': f'{type(exc).__name__}: {exc}',
+                'source_path': os.path.realpath(accounts)}
+
+
+def _write_stop_outcome(reason, *, forced=False, cleanup=None):
+    """Persist one authoritative terminal reason for API, UI, and history."""
+    payload = {}
+    try:
+        with open(LIVE, encoding='utf-8') as handle:
+            value = json.load(handle)
+        if isinstance(value, dict):
+            payload = value
+    except (OSError, ValueError, TypeError):
+        pass
+    effective = 'forced_kill' if forced else str(reason or 'process_exited')
+    message = stop_reason_message(effective, forced=forced)
+    payload.update(running=False, finished=False, status='stopped',
+                   stop_reason=effective, stop_message=message,
+                   stop_at=time.time())
+    payload['startup'] = dict(payload.get('startup') or {}, phase='stopped',
+                              message=message)
+    if cleanup is not None:
+        payload['successful_cleanup'] = cleanup
+    atomic_json_replace(LIVE, payload, replace_attempts=100)
+    _LIVE_CACHE.update(at=0.0, data=None)
+    return {'stop_reason': effective, 'stop_message': message,
+            'successful_cleanup': cleanup}
 
 
 def _live_state_uncached():
@@ -1575,6 +1785,20 @@ def _live_state_uncached():
     live['pid'] = int(record['pid']) if running else None
     live['version'] = APP_VERSION
     if not running:
+        cleanup = _finalize_success_cleanup()
+        if cleanup is not None:
+            live['successful_cleanup'] = cleanup
+        if not live.get('stop_reason'):
+            reason = ('completed' if live.get('finished') and
+                      str(live.get('status') or '') == 'complete'
+                      else STATE.get('detected_stop_reason') or 'process_exited')
+            live['stop_reason'] = reason
+            exit_code = STATE.get('last_process_exit_code')
+            live['stop_message'] = stop_reason_message(
+                reason, exit_code=exit_code, error=live.get('stop_error'))
+            if exit_code is not None:
+                live.setdefault('stop_exit_codes', [{
+                    'process': 0, 'pid': None, 'exit_code': int(exit_code)}])
         # live.json 是上一轮的快照，停机时应以磁盘上的持久设备池为准。
         # 只数本项目设备目录，不导入工作进程依赖，页面首次打开也能立即显示。
         idle_devices = _count_device_slots()
@@ -1665,6 +1889,12 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     _reset_run_artifacts(processes)
     run_out = os.path.join(HERE, 'data', f'run-{int(time.time())}.jsonl')
     STATE['run_out'] = run_out
+    success_registry = run_out[:-6] + '-successful-accounts.sqlite3'
+    STATE['success_registry'] = success_registry
+    # Source rewriting is paused until winner-order boundary cases are proven.
+    STATE['cleanup_success'] = False
+    STATE['detected_stop_reason'] = ''
+    STATE['last_process_exit_code'] = None
     STATE['started_at'] = time.time()
     # Publish a synchronous first frame before spawning Python workers.  The
     # browser polls immediately after the Start response, so it must never sit
@@ -1691,17 +1921,15 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
             'public_header_retries': 0,
         },
     }
-    live_tmp = LIVE + '.tmp'
-    with open(live_tmp, 'w', encoding='utf-8') as handle:
-        json.dump(initial_live, handle, ensure_ascii=False)
-    os.replace(live_tmp, LIVE)
+    atomic_json_replace(LIVE, initial_live, replace_attempts=100)
     if byte_stream:
         cmd = [PYTHON, os.path.join(HERE, 'run_mp.py'),
                '--accounts', accounts, '--processes', str(processes),
                '--threads', str(threads), '--result-prefix', run_out[:-6],
                '--total-concurrency', str(actual_total_threads),
                '--byte-stream', '--byte-task-id', os.path.basename(run_out[:-6]),
-               '--limit', str(limit)]
+               '--limit', str(limit),
+               '--success-registry', success_registry]
         api = proxy_api()
         if not api:
             return {'error': '没有代理接口：请设置环境变量 GSA_PROXY_API 或写 secrets.json'}
@@ -1727,7 +1955,8 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
                '--accounts', accounts, '--processes', str(processes),
                '--threads', str(threads), '--result-prefix', run_out[:-6],
                '--source-index', prepared.index_path,
-               '--total-concurrency', str(actual_total_threads)]
+               '--total-concurrency', str(actual_total_threads),
+               '--success-registry', success_registry]
         cmd += ['--limit', str(limit)]
         api = proxy_api()
         if not api:
@@ -1761,6 +1990,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
                '--anisette-timeout', str(flow_timeout),
                '--register-timeout', str(flow_timeout),
                '--web-timeout', str(flow_timeout),
+               '--success-registry', success_registry,
                '--device-max-uses', str(max(0, int(device_max_uses or 0)))]
         if verify_web:
             cmd.append('--verify-web')
@@ -1788,7 +2018,8 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         log.close()
     STATE.update(proc=proc, accounts=accounts, threads=threads, limit=limit,
                  total=total, processes=processes, started=time.time(),
-                 pending_accounts=None, byte_stream=byte_stream)
+                 pending_accounts=None, byte_stream=byte_stream,
+                 success_registry=success_registry, cleanup_success=False)
     if IS_WINDOWS:
         pgid = proc.pid
     else:
@@ -1803,6 +2034,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         'processes': processes, 'started': STATE['started'],
         'byte_stream': byte_stream,
         'started_at': STATE['started_at'], 'run_out': STATE['run_out'],
+        'success_registry': success_registry, 'cleanup_success': False,
     })
     try:
         _write_task_history_record(_new_task_history_record(
@@ -1887,10 +2119,7 @@ def _clear_live_device_counts():
         if isinstance(live, dict):
             live.update(device_registered=0, device_ready=0,
                         device_in_use=0, device_registering=0)
-            tmp = LIVE + '.tmp'
-            with open(tmp, 'w', encoding='utf-8') as handle:
-                json.dump(live, handle, ensure_ascii=False)
-            os.replace(tmp, LIVE)
+            atomic_json_replace(LIVE, live)
     except (OSError, ValueError, TypeError):
         pass
     _LIVE_CACHE.update(at=0.0, data=None)
@@ -1912,8 +2141,15 @@ def stop_job():
         if stopped:
             _clear_task_record()
             STATE['proc'] = None
+            cleanup = _finalize_success_cleanup(record)
+            outcome = _write_stop_outcome(
+                'user_manual_stop', forced=forced, cleanup=cleanup)
+        else:
+            outcome = {'stop_reason': 'stop_failed',
+                       'stop_message': 'Windows 任务进程树仍未退出'}
         _LIVE_CACHE.update(at=0.0, data=None)
         return {'ok': stopped, 'pid': pid, 'pgid': pgid, 'forced': forced,
+                **outcome,
                 **({} if stopped else {'error': 'Windows 任务进程树仍未退出'})}
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -1942,8 +2178,15 @@ def stop_job():
     if stopped:
         _clear_task_record()
         STATE['proc'] = None
+        cleanup = _finalize_success_cleanup(record)
+        outcome = _write_stop_outcome(
+            'user_manual_stop', forced=forced, cleanup=cleanup)
+    else:
+        outcome = {'stop_reason': 'stop_failed',
+                   'stop_message': '任务进程组仍未退出'}
     _LIVE_CACHE.update(at=0.0, data=None)
     return {'ok': stopped, 'pid': pid, 'pgid': pgid, 'forced': forced,
+            **outcome,
             **({} if stopped else {'error': '任务进程组仍未退出'})}
 
 
@@ -2226,7 +2469,14 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             eligible_paths.append(path)
         paths = eligible_paths
-        if paths and all(os.path.isfile(_ledger_path(path)) for path in paths):
+        try:
+            descriptors = [_resolve_result_ledger(path) for path in paths]
+        except RuntimeError as exc:
+            return {'error': str(exc), 'total': 0, 'rows': [],
+                    'status': want, 'query': query, 'scoped': scoped,
+                    'task_id': task_id, 'page': 1, 'pages': 1,
+                    'has_prev': False, 'has_next': False}
+        if paths and all(descriptors):
             response = _ledger_result_page(paths, want, query, limit, page)
             response.update(scoped=scoped, task_id=task_id)
             if not scoped:
@@ -2338,112 +2588,38 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             eligible_paths.append(path)
         paths = eligible_paths
-        if paths and all(os.path.isfile(_ledger_path(path)) for path in paths):
-            return self._export_ledgers(paths, want, fmt)
-        if sum(os.path.getsize(path) for path in paths) > 64 * 1024 * 1024:
-            return self._json({
-                'error': '旧任务没有耐久索引，已禁用大文件无界导出'})
-        rows, seen = [], set()
-        for path in paths:
-                try:
-                    if cutoff and os.path.getmtime(path) < cutoff - 5:
-                        continue
-                except OSError:
-                    continue
-                try:
-                    handle = open(path, encoding='utf-8', errors='replace')
-                except OSError:
-                    continue
-                with handle:
-                    for line in handle:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            r = json.loads(line)
-                        except ValueError:
-                            continue
-                        st = str(r.get('status') or '')
-                        if want == 'other':
-                            if st not in ('undetermined', 'error', 'need_mac'):
-                                continue
-                        elif want and want != 'all' and st != want:
-                            continue
-                        email = str(r.get('email') or '')
-                        if not email or email in seen:
-                            continue
-                        seen.add(email)
-                        rows.append(r)
-        # 导出文件名同时保留内容类型、结果分类和北京时间，便于多次导出后追溯。
-        # 文件名保持 ASCII，筛选参数中的控制字符不得进入响应头。
-        from datetime import datetime, timedelta, timezone
-        safe_status = re.sub(r'[^a-zA-Z0-9_-]', '_', want or 'all')[:80]
-        exported_at = datetime.now(timezone(timedelta(hours=8))).strftime(
-            '%Y%m%d-%H%M%S')
-        if fmt == 'csv':
-            import csv as _csv, io as _io
-            buf = _io.StringIO()
-            w = _csv.writer(buf)
-            fields = ('email', 'status', 'attempts', 'http', 'ec', 'ms',
-                      'slot', 'device_id', 'device_uses', 'device_limit', 'detail',
-                      'retry_reason', 'proxy_changed', 'proxy_change_count',
-                      'proxy_entries', 'retry_ip_ms', 'ip_wait_none')
-            w.writerow(fields)
-            for r in rows:
-                w.writerow([
-                    json.dumps(r.get(k), ensure_ascii=False)
-                    if isinstance(r.get(k), (list, dict)) else r.get(k, '')
-                    for k in fields
-                ])
-            out = buf.getvalue()
-            ctype = 'text/csv; charset=utf-8'
-            name = f'export-details-{safe_status}-{exported_at}.csv'
-        else:
-            src = {}
-            history_record = _read_task_history_record(task_id) if task_id else None
-            acc = ((history_record or {}).get('accounts') or STATE['accounts'])
-            try:
-                with open(acc, encoding='utf-8', errors='replace') as handle:
-                    for line in handle:
-                        line = line.strip()
-                        if '----' in line:
-                            src[line.split('----', 1)[0]] = line
-            except OSError:
-                pass
-            body = []
-            for r in rows:
-                em = str(r.get('email') or '')
-                line = src.get(em)
-                if line:
-                    body.append(line)
-                elif em:
-                    body.append(em)      # 原始文件里没有这行时只导 email
-            out = '\n'.join(body) + ('\n' if body else '')
-            ctype = 'text/plain; charset=utf-8'
-            name = f'export-accounts-{safe_status}-{exported_at}.txt'
-        data = out.encode('utf-8')
-        self.send_response(200)
-        self.send_header('Content-Type', ctype)
-        self.send_header('Content-Disposition', f'attachment; filename="{name}"')
-        self.send_header('Content-Length', str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            descriptors = [_resolve_result_ledger(path) for path in paths]
+        except RuntimeError as exc:
+            return self._json({'error': str(exc)})
+        if paths and all(descriptors):
+            if fmt == 'txt' and any(kind == 'byte' for kind, _ in descriptors):
+                return self._json({
+                    'error': ('当前字节任务的账号密码导出尚未启用安全只读索引；'
+                              '请使用“导出明细”CSV，或等待任务迁移')})
+            return self._export_ledgers(paths, want, fmt, descriptors)
+        return self._json({
+            'error': ('结果索引未就绪，已拒绝扫描源账号文件；'
+                      '请等待当前分片建立索引，历史任务需先迁移')})
 
-    def _export_ledgers(self, paths, want, fmt):
+    def _export_ledgers(self, paths, want, fmt, descriptors=None):
         """Spool a bounded-memory export from durable result ledgers."""
         import csv as _csv
         import shutil as _shutil
+        import sqlite3 as _sqlite3
         import tempfile as _tempfile
+        from pathlib import Path as _Path
         from datetime import datetime, timedelta, timezone
-        from gsanode import LocalResultLedger
-        safe_status = re.sub(r'[^a-zA-Z0-9_-]', '_', want or 'all')[:80]
+        from gsanode import ByteResultLedger
         exported_at = datetime.now(timezone(timedelta(hours=8))).strftime(
             '%Y%m%d-%H%M%S')
         suffix = '.csv' if fmt == 'csv' else '.txt'
+        export_dir = os.path.join(HERE, 'data')
+        os.makedirs(export_dir, exist_ok=True)
         descriptor, temp_path = _tempfile.mkstemp(
-            prefix='.export-', suffix=suffix, dir=os.path.join(HERE, 'data'))
+            prefix='.export-', suffix=suffix, dir=export_dir)
         os.close(descriptor)
-        ledgers = []
+        descriptors = descriptors or [_resolve_result_ledger(path) for path in paths]
         try:
             with open(temp_path, 'w', encoding='utf-8', newline='') as output:
                 writer = None
@@ -2454,11 +2630,26 @@ class Handler(BaseHTTPRequestHandler):
                           'ip_wait_none')
                 if fmt == 'csv':
                     writer = _csv.writer(output); writer.writerow(fields)
-                for result_path in paths:
-                    ledger = LocalResultLedger.open_existing(
-                        _ledger_path(result_path))
-                    ledgers.append(ledger)
-                    for row in ledger.iter_rows(want):
+                for kind, ledger_path in descriptors:
+                    if kind == 'byte':
+                        rows = ByteResultLedger.iter_results_existing(
+                            ledger_path, want)
+                    else:
+                        status_sql, params = _status_sql(want)
+                        reader = _sqlite3.connect(
+                            _Path(ledger_path).resolve().as_uri() + '?mode=ro',
+                            uri=True, timeout=1)
+                        cursor = reader.execute(
+                            'SELECT payload FROM results WHERE 1=1' + status_sql +
+                            ' ORDER BY row_id', params)
+                        def dense_rows(cursor=cursor, reader=reader):
+                            try:
+                                for (payload,) in cursor:
+                                    yield json.loads(payload)
+                            finally:
+                                reader.close()
+                        rows = dense_rows()
+                    for row in rows:
                         if writer is not None:
                             writer.writerow([
                                 json.dumps(row.get(key), ensure_ascii=False)
@@ -2473,19 +2664,18 @@ class Handler(BaseHTTPRequestHandler):
             size = os.path.getsize(temp_path)
             ctype = ('text/csv; charset=utf-8' if fmt == 'csv'
                      else 'text/plain; charset=utf-8')
-            kind = 'details' if fmt == 'csv' else 'accounts'
-            name = f'export-{kind}-{safe_status}-{exported_at}{suffix}'
+            name, display_name = export_filenames(want, fmt, exported_at)
+            from urllib.parse import quote as _quote
             self.send_response(200)
             self.send_header('Content-Type', ctype)
             self.send_header(
                 'Content-Disposition', f'attachment; filename="{name}"')
+            self.send_header('X-Export-Filename', _quote(display_name, safe=''))
             self.send_header('Content-Length', str(size))
             self.end_headers()
             with open(temp_path, 'rb') as source:
                 _shutil.copyfileobj(source, self.wfile, length=1024 * 1024)
         finally:
-            for ledger in ledgers:
-                ledger.close()
             try:
                 os.unlink(temp_path)
             except OSError:
@@ -2926,6 +3116,14 @@ font-feature-settings:"tnum" 1,"lnum" 1}
 .b-blue{background:#dbeafe;color:#1e40af}
 .scroll{max-height:520px;max-width:100%;overflow:auto}
 .result-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.export-progress{display:none;align-items:center;gap:7px;min-width:190px;color:var(--dim);
+font-size:11px}.export-progress.show{display:flex}.export-progress .track{position:relative;
+width:92px;height:6px;border-radius:999px;background:#e5e7eb;overflow:hidden}
+.export-progress .track>i{position:absolute;inset:0 auto 0 -38%;width:38%;border-radius:999px;
+background:var(--blue);animation:export-pulse 1.1s ease-in-out infinite}
+.export-progress.done .track>i{left:0;width:100%;animation:none;background:var(--green)}
+.export-progress.error .track>i{left:0;width:100%;animation:none;background:var(--red)}
+@keyframes export-pulse{0%{left:-38%}100%{left:100%}}
 .result-pager{display:flex;justify-content:flex-end;align-items:center;gap:8px;
 padding:10px 14px;border-top:1px solid var(--line);font-size:12px;color:var(--dim)}
 .result-pager .btn{padding:5px 11px;font-size:12px}
@@ -3122,6 +3320,10 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
           </select>
           <button class="btn ghost" id="expTxt" style="padding:5px 12px;font-size:12px">导出账号</button>
           <button class="btn ghost" id="expCsv" style="padding:5px 12px;font-size:12px">导出明细</button>
+          <span id="exportHint" class="muted" style="font-size:12px"></span>
+          <span id="exportProgress" class="export-progress" role="status" aria-live="polite">
+            <span class="track"><i></i></span><span id="exportProgressText">准备导出</span>
+          </span>
           <button class="btn ghost" id="taskHistory" type="button"
             style="padding:5px 12px;font-size:12px">历史任务</button>
           <span class="hint" id="tblHint">实时刷新</span>
@@ -3251,7 +3453,8 @@ const cls = s => !s ? 'b-gray'
   : ['wrong_password','not_found'].includes(s) ? 'b-red'
   : ['locked','security_lock','not_active','need_2fa','need_mac'].includes(s) ? 'b-amber'
   : ['timeout'].includes(s) ? 'b-gray' : 'b-blue';
-const statusLabel = s => ({valid:'密码正确',not_active:'未激活'})[s] || s;
+const statusLabel = s => ({valid:'密码正确',not_active:'未激活',
+  duplicate_skipped:'同邮箱已成功，自动跳过'})[s] || s;
 const webStatusLabel = s => ({
   valid:'密码正确',
   security_lock:'锁定', wrong_password:'密码错误', not_found:'不存在',
@@ -3762,7 +3965,8 @@ async function stop(){
   $('hint').textContent = '正在停止…';
   $('hint').style.color = 'var(--dim)';
   const res = await post('/api/stop');
-  $('hint').textContent = res.error ? ('✕ ' + res.error) : '已停止';
+  $('hint').textContent = res.error ? ('✕ ' + res.error)
+    : ('已停止：' + (res.stop_message || '用户手动停止'));
   $('hint').style.color = res.error ? 'var(--red)' : 'var(--dim)';
   await tick();
 }
@@ -3811,15 +4015,61 @@ for(const id of TASK_CHECK_FIELDS){
 }
 
 /* ---- 导出 ---- */
-function exportAs(fmt){
+let EXPORT_TIMER = null;
+let EXPORT_HIDE_TIMER = null;
+let EXPORT_STARTED_AT = 0;
+function startExportProgress(){
+  clearTimeout(EXPORT_HIDE_TIMER);
+  clearInterval(EXPORT_TIMER);
+  EXPORT_STARTED_AT = Date.now();
+  const box = $('exportProgress');
+  box.className = 'export-progress show';
+  $('exportProgressText').textContent = '正在准备 · 0秒';
+  $('expTxt').disabled = true; $('expCsv').disabled = true;
+  EXPORT_TIMER = setInterval(()=>{
+    const elapsed = Math.max(0, Math.floor((Date.now()-EXPORT_STARTED_AT)/1000));
+    $('exportProgressText').textContent = `正在准备 · ${elapsed}秒`;
+  }, 1000);
+}
+function finishExportProgress(kind, message){
+  clearInterval(EXPORT_TIMER); EXPORT_TIMER = null;
+  const box = $('exportProgress');
+  box.className = `export-progress show ${kind}`;
+  $('exportProgressText').textContent = message;
+  $('expTxt').disabled = false; $('expCsv').disabled = false;
+  EXPORT_HIDE_TIMER = setTimeout(()=>{ box.className='export-progress'; }, 5000);
+}
+async function exportAs(fmt){
+  if(EXPORT_TIMER) return;
   const st = $('filter').value;
   const task = RESULT_TASK_ID ? `&task_id=${encodeURIComponent(RESULT_TASK_ID)}` : '';
   const url = `/api/export?status=${encodeURIComponent(st)}&fmt=${fmt}${task}`;
-  const a = document.createElement('a');
-  a.href = url; a.download = '';
-  document.body.appendChild(a); a.click(); a.remove();
-  $('tblHint').textContent = '已导出';
-  setTimeout(()=>{ $('tblHint').textContent = '实时刷新'; }, 2000);
+  $('exportHint').textContent = '正在生成导出文件…';
+  startExportProgress();
+  try{
+    const response = await fetch(url);
+    const contentType = String(response.headers.get('Content-Type') || '').toLowerCase();
+    if(!response.ok || contentType.includes('application/json')){
+      let detail = `HTTP ${response.status}`;
+      try{ const body = await response.json(); detail = body.error || detail; }catch(e){}
+      throw new Error(detail);
+    }
+    const blob = await response.blob();
+    let filename = response.headers.get('X-Export-Filename') || '';
+    try{ filename = decodeURIComponent(filename); }catch(e){}
+    if(!filename) filename = `账号导出-${Date.now()}.${fmt==='csv'?'csv':'txt'}`;
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl; a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(objectUrl), 1000);
+    $('exportHint').textContent = `已导出：${filename}`;
+    finishExportProgress('done', '导出完成');
+    setTimeout(()=>{ $('exportHint').textContent = ''; }, 3000);
+  }catch(error){
+    $('exportHint').textContent = `导出失败：${error.message || error}`;
+    finishExportProgress('error', '导出失败');
+  }
 }
 $('expTxt').onclick = () => exportAs('txt');
 $('expCsv').onclick = () => exportAs('csv');
@@ -3887,6 +4137,7 @@ function taskHistoryRow(item){
         <span>${esc(taskTime(item.started_at))}</span><span>${esc(item.id)}</span>
         <span>${done} / ${total} 条</span><span>${esc(concurrency)}</span>
         <span>${esc(elapsed)}</span><span>${esc(size)}</span>
+        ${item.stop_message ? `<span>停止原因：${esc(item.stop_message)}</span>` : ''}
       </div>
     </div>
     <div class="task-history-actions">
@@ -4024,15 +4275,37 @@ $('currentResults').onclick = () => {
 
 /* ---- 主循环 ---- */
 function setStat(id, v){ $(id).textContent = num(v); }
+let LIVE_READ_FAILURES = 0;
+let LAST_LIVE_SUCCESS_AT = 0;
 
 async function tick(){
   if(TICK_RUNNING) return;
   TICK_RUNNING = true;
   const controller = new AbortController();
-  const timeout = setTimeout(()=>controller.abort(), 4000);
+  // 高并发或首次建立结果索引时允许服务端完成读取；超时只重连，不停止任务。
+  const timeout = setTimeout(()=>controller.abort(), 30000);
   let d;
-  try{ d = await (await fetch('/api/live?t='+Date.now(), {signal:controller.signal})).json(); }
-  catch(e){ $('stateTag').innerHTML='<span class="dot" style="background:#dc2626"></span>读取失败'; return; }
+  try{
+    const response = await fetch('/api/live?t='+Date.now(), {signal:controller.signal});
+    if(typeof response.ok === 'boolean' && !response.ok)
+      throw new Error(`HTTP ${response.status}`);
+    d = await response.json();
+    LIVE_READ_FAILURES = 0;
+    LAST_LIVE_SUCCESS_AT = Date.now();
+  }
+  catch(e){
+    LIVE_READ_FAILURES += 1;
+    const cause = e && e.name === 'AbortError'
+      ? '状态读取超时（30秒）'
+      : `状态读取失败：${e && e.message ? e.message : e}`;
+    $('stateTag').innerHTML = '<span class="dot" style="background:#f59e0b"></span>'
+      + '监控重连中（后台任务继续）';
+    $('modeHint').textContent = `${cause}；只影响页面刷新，不会发送停止命令，后台任务继续运行，正在重试（第 ${LIVE_READ_FAILURES} 次）`;
+    $('stateTag').title = LAST_LIVE_SUCCESS_AT
+      ? `上次成功读取：${new Date(LAST_LIVE_SUCCESS_AT).toLocaleTimeString('zh-CN',{hour12:false})}`
+      : '尚未成功读取状态';
+    return;
+  }
   finally{ clearTimeout(timeout); TICK_RUNNING = false; }
   if(d.error){
     if(d.need_login){ $('gate').style.display='flex'; $('pwd').focus(); return; }
@@ -4050,7 +4323,8 @@ async function tick(){
   setStat('sInactive', by.not_active);
   setStat('s2fa', by.need_2fa); setStat('sNF', by.not_found);
   setStat('sTO', by.timeout);
-  setStat('sOther', (by.undetermined||0)+(by.error||0)+(by.need_mac||0));
+  setStat('sOther', (by.undetermined||0)+(by.error||0)+(by.need_mac||0)
+    +(by.duplicate_skipped||0));
 
   const pct = total ? done/total*100 : 0;
   $('bar').style.width = pct.toFixed(1)+'%';
@@ -4148,11 +4422,12 @@ async function tick(){
     + (reTop ? ` · ${reTop}` : '');
   $('mEta').textContent = d.eta == null ? '--' : `剩 ${((s)=>s>=60?Math.floor(s/60)+'分'+Math.ceil(s%60)+'秒':Math.ceil(s)+'秒')(Math.round(d.eta))}`;
 
+  const stoppedReason = d.stop_message || '未知原因';
   $('stateTag').innerHTML = d.running
     ? `<span class="dot" style="background:var(--blue)"></span>${startupActive ? '启动中 · '+(startupLabels[startup.phase] || '初始化') : '运行中'}`
     : d.finished
       ? `<span class="dot" style="background:var(--green)"></span>${d.status==='complete'?'已完成':'部分完成'}`
-      : '<span class="dot" style="background:#9ca3af"></span>已停止';
+      : `<span class="dot" style="background:#9ca3af"></span>已停止 · ${esc(stoppedReason)}`;
   // 只有确认状态后才改按钮；fetch 失败时保持原样，避免永久 disabled
   if(typeof d.running === 'boolean'){
     $('start').disabled = d.running;
@@ -4161,9 +4436,12 @@ async function tick(){
     $('accountHistory').dataset.running = d.running ? '1' : '0';
     $('manageAccountFiles').disabled = d.running;
   }
+  const cleanup = d.successful_cleanup || {};
   $('modeHint').textContent = startupActive
     ? (startup.message || '正在初始化')
-    : d.incomplete ? `⚠ 缺 ${num(d.incomplete)} 条` : '本地执行';
+    : cleanup.removed_lines
+      ? `已自动删除 ${num(cleanup.removed_lines)} 条同邮箱冗余数据`
+      : d.incomplete ? `⚠ 缺 ${num(d.incomplete)} 条` : '本地执行';
 
   LAST = d;
   const want = $('filter').value;

@@ -30,6 +30,10 @@ import threading
 import time
 import urllib.request
 
+from successful_accounts import (SuccessfulAccountRegistry,
+                                 compact_successful_accounts)
+from platform_runtime import atomic_json_replace
+
 
 SHUFFLE_SEED = 20261125
 DELAYED_RETRY_SECONDS = 3.0
@@ -904,12 +908,7 @@ def write_startup_live(path, startup, **fields):
         'startup': dict(startup or {}),
     }
     payload.update(fields)
-    target = os.path.abspath(path)
-    os.makedirs(os.path.dirname(target) or '.', exist_ok=True)
-    tmp = target + '.startup.tmp'
-    with open(tmp, 'w', encoding='utf-8') as handle:
-        json.dump(payload, handle, ensure_ascii=False)
-    os.replace(tmp, target)
+    atomic_json_replace(os.path.abspath(path), payload)
 
 
 class ProcessDeviceHeaderCache:
@@ -1015,6 +1014,10 @@ def main():
     ap.add_argument('--precheck-timeout', type=float, default=8.0)
     ap.add_argument('--out', default='./data/simple-run.jsonl')
     ap.add_argument('--live', default='./data/live.json', help='实时状态文件，供页面读取')
+    ap.add_argument('--success-registry', default='', dest='success_registry',
+                    help='跨进程成功邮箱登记库；成功后同邮箱后续密码不再请求')
+    ap.add_argument('--cleanup-success', action='store_true', dest='cleanup_success',
+                    help='单进程结束后原子删除成功邮箱的其他文本行')
     args = ap.parse_args()
     if args.offset < 0 or args.limit < 0 or args.threads < 1:
         ap.error('offset/limit must be >= 0 and threads must be >= 1')
@@ -1024,6 +1027,8 @@ def main():
     args.register_timeout = flow_timeout
     args.web_timeout = flow_timeout
     startup_started = time.monotonic()
+    success_registry = (SuccessfulAccountRegistry(args.success_registry)
+                        if args.success_registry else None)
     startup_state = {
         'phase': 'device_scan', 'message': '正在扫描持久化设备',
         'process_ready': 1, 'process_total': 1,
@@ -1529,11 +1534,8 @@ def main():
                 'recent': recent,
                 'worker_stages': worker_stages,
             }
-            tmp = path + '.tmp'
             try:
-                with open(tmp, 'w', encoding='utf-8') as handle:
-                    json.dump(payload, handle, ensure_ascii=False)
-                os.replace(tmp, path)
+                atomic_json_replace(path, payload)
             except OSError:
                 pass
             if elapsed - stage_log_last >= 5.0:
@@ -1992,6 +1994,57 @@ def main():
                     mark_worker_stage(tid, 'idle')
                     continue
                 context = retry_context or {}
+                dedupe_owner = str(context.get('dedupe_owner') or
+                                   f'{os.getpid()}:{args.out}:{source_row_id}')
+                winner = None
+                if success_registry is not None:
+                    try:
+                        claim = success_registry.claim(email, dedupe_owner)
+                        if claim.get('state') == 'successful':
+                            winner = claim
+                    except Exception:                              # noqa: BLE001
+                        winner = None
+                if winner is not None:
+                    # Another thread/process already proved one password for
+                    # this e-mail.  Persist a terminal row without another
+                    # Apple request; physical source deletion waits for exit.
+                    row = {
+                        'source_row_id': source_row_id, 'tid': tid, 'slot': slot,
+                        'email': email, 'status': 'duplicate_skipped',
+                        'raw_status': 'duplicate_skipped',
+                        'final': 'duplicate_skipped', 'overridden': False,
+                        'detail': '同邮箱已有密码验证成功，本行已跳过',
+                        'winner_source_row_id': winner['source_row_id'],
+                        'ms': 0.0, 'thread_cpu_ms': 0.0,
+                        'attempts': 0, 'web_attempts': 0,
+                    }
+                    line = json.dumps(row, ensure_ascii=False)
+                    ledger_row = dict(row, password='')
+                    if source_meta is not None:
+                        ledger_row = {
+                            key: source_meta.get(key) for key in (
+                                'line_start_offset', 'next_line_start', 'kind',
+                                'content_bytes', 'preview', 'detail')
+                        }
+                        ledger_row['result'] = dict(row, password='')
+                    publish_result_event({
+                        'row': row, 'line': line, 'ledger_row': ledger_row,
+                        'final_status': 'duplicate_skipped',
+                        'raw_status': 'duplicate_skipped',
+                        'thread_cpu': 0.0, 'chk_cpu': 0.0,
+                        'bucket_cpu': 0.0, 'otp_cpu': 0.0, 'tail_cpu': 0.0,
+                        'gap_ms': gap_ms, 'loop_ms': 0.0,
+                        'ip_ms': ip_ms, 'otp_ms': otp_ms, 'chk_ms': 0.0,
+                        'otp_metric': otp_metric, 'attempts': 0,
+                        'web_attempts': 0, 'retry_reason': '',
+                        'web_method': None, 'web_status': None,
+                        'web_http': None, 'gsa_status': 'duplicate_skipped',
+                        'elapsed': 0.0,
+                    })
+                    mine += 1
+                    t_prev_end = time.perf_counter()
+                    mark_worker_stage(tid, 'idle')
+                    continue
                 proxy_entries = list(context.get('proxy_entries') or [])
                 entry = _proxy_host(proxy)
                 if entry and (was_retry or not proxy_entries):
@@ -2211,6 +2264,22 @@ def main():
                     overridden = final_status != status
                 if deferred_retry:
                     break
+                success_registered = False
+                if final_status == 'valid' and success_registry is not None:
+                    try:
+                        success_registered = success_registry.mark_success(
+                            email, source_row_id, password, dedupe_owner)
+                    except Exception:                              # noqa: BLE001
+                        success_registered = False
+                        try:
+                            success_registry.release(email, dedupe_owner)
+                        except Exception:                          # noqa: BLE001
+                            pass
+                elif success_registry is not None:
+                    try:
+                        success_registry.release(email, dedupe_owner)
+                    except Exception:                              # noqa: BLE001
+                        pass
                 device_meta = (device_meta or
                                pool.worker_slot_result_metadata(slot))
                 proxy_entries, proxy_changed, proxy_change_count = \
@@ -2243,7 +2312,9 @@ def main():
                        'web_attempts': web_attempts,
                        'web_proxy_rotations': web_proxy_rotations,
                        'web_rotation_exhausted': web_rotation_exhausted,
-                       'web_ms': round(web_ms, 1)}
+                       'web_ms': round(web_ms, 1),
+                       'success_registered': success_registered,
+                       'dedupe_owner': dedupe_owner}
                 line = json.dumps(row, ensure_ascii=False)
                 mark_worker_stage(tid, 'result_write')
                 ledger_row = dict(row, password=password)
@@ -2417,6 +2488,15 @@ def main():
                     if byte_mode else row_count)
     complete_now = (bool(final_checkpoint.get('shard_done'))
                     if byte_mode else done_now >= expected_now)
+    fatal_failure = (result_failure[0] if result_failure else
+                     producer_error if producer_error is not None else
+                     RuntimeError('result merger did not finish')
+                     if merger_stuck else None)
+    worker_error = next(iter(results.get('worker_errors') or []), None)
+    caught_error = (fatal_failure if fatal_failure is not None else
+                    RuntimeError(worker_error) if worker_error else None)
+    stop_error = (f'{type(caught_error).__name__}: {caught_error}'[:500]
+                  if caught_error is not None else '')
     results['total'] = expected_now
     results['expected'] = expected_now
     results['incomplete'] = (0 if complete_now else
@@ -2431,6 +2511,14 @@ def main():
         # 状态必须由"实际完成数 vs 预期数"决定，不能无条件标完成
         final['finished'] = complete_now
         final['status'] = 'complete' if complete_now else 'incomplete'
+        final['stop_reason'] = ('completed' if complete_now else
+                                'caught_error' if caught_error is not None else
+                                'worker_incomplete')
+        final['stop_message'] = ('任务正常完成' if complete_now else
+                                 f'捕获到错误：{stop_error}'
+                                 if caught_error is not None else
+                                 '工作进程提前退出，数据未全部处理')
+        final['stop_error'] = stop_error
         final['expected'] = expected_now
         final['done'] = done_now
         final.update(final_progress)
@@ -2454,18 +2542,25 @@ def main():
                                 phase='complete' if complete_now else 'stopped',
                                 message='任务已完成' if complete_now else '任务未完整完成',
                                 elapsed=round(wall, 1))
-        with open(args.live, 'w', encoding='utf-8') as handle:
-            json.dump(final, handle, ensure_ascii=False)
+        atomic_json_replace(args.live, final)
     except OSError:
         pass
 
     ledger_state = ledger.checkpoint()
     ledger.close()
 
-    fatal_failure = (result_failure[0] if result_failure else
-                     producer_error if producer_error is not None else
-                     RuntimeError('result merger did not finish')
-                     if merger_stuck else None)
+    cleanup_summary = None
+    if args.cleanup_success and args.success_registry:
+        cleanup_summary = compact_successful_accounts(
+            args.accounts, args.success_registry)
+        try:
+            with open(args.live, encoding='utf-8') as handle:
+                final = json.load(handle)
+            final['successful_cleanup'] = cleanup_summary
+            atomic_json_replace(args.live, final)
+        except (OSError, ValueError, TypeError):
+            pass
+
     if fatal_failure is not None:
         if ip_pool is not None:
             ip_pool.stop()

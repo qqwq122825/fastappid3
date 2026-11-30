@@ -735,7 +735,10 @@ class ByteResultLedger:
             raise ValueError('invalid page bounds')
         status, query = str(status or 'all'), str(query or '').strip()
         where, params = ["kind='valid'"], []
-        if status != 'all':
+        if status == 'other':
+            where.append('status IN (?,?,?)')
+            params.extend(('undetermined', 'error', 'need_mac'))
+        elif status != 'all':
             where.append('status=?'); params.append(status)
         if query:
             where.append('email LIKE ?'); params.append('%' + query + '%')
@@ -765,7 +768,10 @@ class ByteResultLedger:
             raise ValueError('invalid page bounds')
         status, query = str(status or 'all'), str(query or '').strip()
         where, params = ["kind='valid'"], []
-        if status != 'all':
+        if status == 'other':
+            where.append('status IN (?,?,?)')
+            params.extend(('undetermined', 'error', 'need_mac'))
+        elif status != 'all':
             where.append('status=?'); params.append(status)
         if query:
             where.append('email LIKE ?'); params.append('%' + query + '%')
@@ -799,6 +805,11 @@ class ByteResultLedger:
             if status == 'all':
                 cursor = reader.execute(
                     "SELECT payload FROM byte_terminal WHERE kind='valid' ORDER BY line_start")
+            elif status == 'other':
+                cursor = reader.execute(
+                    "SELECT payload FROM byte_terminal WHERE kind='valid' "
+                    "AND status IN (?,?,?) ORDER BY line_start",
+                    ('undetermined', 'error', 'need_mac'))
             else:
                 cursor = reader.execute(
                     "SELECT payload FROM byte_terminal WHERE kind='valid' AND status=? "
@@ -820,6 +831,11 @@ class ByteResultLedger:
             if status == 'all':
                 cursor = reader.execute(
                     "SELECT payload FROM byte_terminal WHERE kind='valid' ORDER BY line_start")
+            elif status == 'other':
+                cursor = reader.execute(
+                    "SELECT payload FROM byte_terminal WHERE kind='valid' "
+                    "AND status IN (?,?,?) ORDER BY line_start",
+                    ('undetermined', 'error', 'need_mac'))
             else:
                 cursor = reader.execute(
                     "SELECT payload FROM byte_terminal WHERE kind='valid' AND status=? "

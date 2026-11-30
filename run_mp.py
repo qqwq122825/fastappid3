@@ -28,11 +28,30 @@ from simple import (histogram_median, histogram_value_at, proxy_api_default,
 from fastcheck.devices import registered_device_slots  # noqa: E402
 from gsanode import (PreparationService, TaskRunner, TaskSpec,
                      plan_byte_shards, prefix_plan)  # noqa: E402
-from platform_runtime import utf8_child_environment, venv_python  # noqa: E402
+from platform_runtime import (atomic_json_replace, utf8_child_environment,
+                              venv_python)  # noqa: E402
+from successful_accounts import compact_successful_accounts  # noqa: E402
 PYTHON = venv_python(HERE)
 DATA = os.path.join(HERE, 'data')
 LIVE = os.path.join(DATA, 'live.json')
 WORKER = os.path.join(HERE, 'simple.py')
+_LIVE_PUBLISH_WARNING_AT = 0.0
+
+
+def publish_live(payload, *, final=False):
+    """Publish controller state without killing work on a transient WinError 5."""
+    global _LIVE_PUBLISH_WARNING_AT
+    try:
+        atomic_json_replace(LIVE, payload,
+                            replace_attempts=100 if final else 40)
+        return True
+    except PermissionError as exc:
+        now = time.monotonic()
+        if final or now - _LIVE_PUBLISH_WARNING_AT >= 30:
+            print(f'警告：实时状态文件暂时被占用，本次状态发布已跳过：{exc}',
+                  flush=True)
+            _LIVE_PUBLISH_WARNING_AT = now
+        return False
 
 
 def count_accounts(path, source_index=''):
@@ -150,6 +169,8 @@ def spawn(args, jobs):
                '--web-timeout', str(args.web_timeout),
                '--device-max-uses', str(args.device_max_uses),
                '--api', args.api]
+        if args.success_registry:
+            cmd += ['--success-registry', args.success_registry]
         if job.get('byte_plan'):
             cmd += ['--byte-plan', job['byte_plan'],
                     '--byte-shard', str(job['byte_shard']),
@@ -167,7 +188,8 @@ def spawn(args, jobs):
             cmd.append('--verify-web')
         if args.anisette_workers:
             cmd += ['--anisette-workers', str(args.anisette_workers)]
-        log = open(os.path.join(DATA, f'mp-p{job["index"]}.log'), 'w', encoding='utf-8')
+        log_path = os.path.join(DATA, f'mp-p{job["index"]}.log')
+        log = open(log_path, 'w', encoding='utf-8')
         try:
             proc = subprocess.Popen(
                 cmd, cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
@@ -177,6 +199,7 @@ def spawn(args, jobs):
             # Close the parent wrapper so repeated runs do not leak log FDs.
             log.close()
         job['proc'] = proc
+        job['log'] = log_path
         procs.append(job)
         range_label = (f'byte-shard={job["byte_shard"]}'
                        if job.get('byte_plan') else
@@ -193,6 +216,76 @@ def read_live(path):
             return json.load(handle)
     except (OSError, ValueError):
         return None
+
+
+def read_log_tail(path, max_bytes=16 * 1024, max_lines=24):
+    """Return a bounded UTF-8 tail so exit code 1 has an actionable reason."""
+    try:
+        with open(path, 'rb') as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - max(1, int(max_bytes))))
+            data = handle.read()
+    except OSError:
+        return ''
+    lines = data.decode('utf-8', 'replace').splitlines()
+    return '\n'.join(lines[-max(1, int(max_lines)):]).strip()
+
+
+def terminal_outcome(complete, jobs, termination_signal=None, child_stops=None):
+    """Build one stable, repair-friendly terminal reason with exit evidence."""
+    child_stops = list(child_stops or [])
+    exit_codes = []
+    for job in jobs:
+        proc = job.get('proc')
+        code = proc.poll() if proc is not None else None
+        exit_codes.append({'process': int(job.get('index') or 0) + 1,
+                           'pid': int(getattr(proc, 'pid', 0) or 0),
+                           'exit_code': code})
+    if complete:
+        return {'stop_reason': 'completed', 'stop_message': '任务正常完成',
+                'stop_exit_codes': exit_codes}
+    if termination_signal:
+        return {
+            'stop_reason': f'termination_signal:{termination_signal}',
+            'stop_message': f'收到终止信号 {termination_signal}',
+            'stop_exit_codes': exit_codes,
+        }
+    caught = next((item for item in child_stops
+                   if item.get('stop_reason') == 'caught_error'), None)
+    if caught is not None:
+        detail = str(caught.get('stop_error') or caught.get('stop_message') or
+                     '未知错误')[:500]
+        return {'stop_reason': 'caught_error',
+                'stop_message': f'捕获到错误：{detail}',
+                'stop_error': detail, 'stop_exit_codes': exit_codes,
+                'child_stops': child_stops}
+    abnormal = [item for item in exit_codes
+                if item['exit_code'] not in (None, 0)]
+    if abnormal:
+        detail = '、'.join(
+            f"P{item['process']}={item['exit_code']}" for item in abnormal)
+        tails = []
+        by_process = {int(job.get('index') or 0) + 1: job for job in jobs}
+        for item in abnormal:
+            job = by_process.get(item['process']) or {}
+            tail = read_log_tail(job.get('log') or '')
+            if tail:
+                tails.append(f"P{item['process']} 日志末尾:\n{tail}")
+        error = '\n\n'.join(tails)[:4000]
+        suffix = ''
+        if error:
+            last_line = next((line.strip() for line in reversed(
+                error.splitlines()) if line.strip()), '')
+            if last_line:
+                suffix = f'；{last_line[:240]}'
+        return {'stop_reason': 'child_exit',
+                'stop_message': f'子进程异常退出：{detail}{suffix}',
+                'stop_error': error,
+                'stop_exit_codes': exit_codes, 'child_stops': child_stops}
+    return {'stop_reason': 'worker_incomplete',
+            'stop_message': '工作进程提前退出，数据未全部处理',
+            'stop_exit_codes': exit_codes, 'child_stops': child_stops}
 
 
 def merge(jobs, started, expected_total=0, wall_started=None):
@@ -235,6 +328,7 @@ def merge(jobs, started, expected_total=0, wall_started=None):
     worker_stage_oldest = {}
     worker_stage_p50 = {}
     startup_rows = []
+    child_stops = []
     finished = True
     finished_flag = True
     for job in jobs:
@@ -248,6 +342,13 @@ def merge(jobs, started, expected_total=0, wall_started=None):
             })
             continue
         startup_rows.append(payload.get('startup') or {})
+        if payload.get('stop_reason') and payload.get('stop_reason') != 'completed':
+            child_stops.append({
+                'process': int(job.get('index') or 0) + 1,
+                'stop_reason': str(payload.get('stop_reason')),
+                'stop_message': str(payload.get('stop_message') or ''),
+                'stop_error': str(payload.get('stop_error') or ''),
+            })
         done += payload.get('done') or 0
         observed_total += payload.get('total') or 0
         cpu += payload.get('cpu_seconds') or 0
@@ -419,6 +520,7 @@ def merge(jobs, started, expected_total=0, wall_started=None):
         'accounts': os.path.join(DATA, 'accounts-placeholder'),
         'finished': finished and finished_flag,
         'processes': len(jobs),
+        'child_stops': child_stops,
         'startup': startup,
     }
 
@@ -446,6 +548,10 @@ def main():
                     dest='max_line_bytes')
     ap.add_argument('--resume', action='store_true',
                     help='复用同一 result-prefix 的耐久账本继续未完范围')
+    ap.add_argument('--success-registry', default='', dest='success_registry',
+                    help='所有子进程共享的成功邮箱 SQLite 登记库')
+    ap.add_argument('--cleanup-success', action='store_true', dest='cleanup_success',
+                    help='子进程全部退出后原子清理成功邮箱的其他文本行')
     ap.add_argument('--slot-base', type=int, default=0, dest='slot_base')
     ap.add_argument('--device-root', default='./data/devices-simple', dest='device_root')
     ap.add_argument('--per-ip', type=int, default=1, dest='per_ip',
@@ -563,10 +669,12 @@ def main():
     started = time.monotonic()
     wall_started = time.time()
     stop = False
+    termination_signal = None
 
     def handler(signum, frame):
-        nonlocal stop
+        nonlocal stop, termination_signal
         stop = True
+        termination_signal = signal.Signals(signum).name
         for job in procs:
             try:
                 job['proc'].terminate()
@@ -580,23 +688,22 @@ def main():
         while not stop:
             alive = [job for job in procs if job['proc'].poll() is None]
             payload = merge(procs, started, expected_total, wall_started)
-            tmp = LIVE + '.tmp'
-            with open(tmp, 'w', encoding='utf-8') as handle:
-                json.dump(payload, handle, ensure_ascii=False)
-            os.replace(tmp, LIVE)
+            publish_live(payload)
             if not alive:
                 # 不能只看"进程都退了"就标完成，还要 done == total
                 complete = bool(payload.get('finished')) and \
                     payload['done'] == payload['total']
                 payload['finished'] = complete
                 payload['status'] = 'complete' if complete else 'incomplete'
+                payload.update(terminal_outcome(
+                    complete, procs, termination_signal,
+                    payload.get('child_stops')))
                 payload['incomplete'] = max(0, payload['total'] - payload['done'])
                 payload['startup'] = dict(
                     payload.get('startup') or {},
                     phase='complete' if complete else 'stopped',
                     message='任务已完成' if complete else '任务未完整完成')
-                with open(LIVE, 'w', encoding='utf-8') as handle:
-                    json.dump(payload, handle, ensure_ascii=False)
+                publish_live(payload, final=True)
                 break
             print(f'  {payload["done"]:>6}/{payload["total"]:<6} '
                   f'{payload["rate"]:6.2f} 条/秒 = {payload["per_hour"]/10000:5.1f} 万/小时 '
@@ -632,13 +739,21 @@ def main():
         payload['done'] == payload['total']
     payload['finished'] = complete
     payload['status'] = 'complete' if complete else 'incomplete'
+    payload.update(terminal_outcome(
+        complete, procs, termination_signal, payload.get('child_stops')))
     payload['incomplete'] = max(0, payload['total'] - payload['done'])
     payload['startup'] = dict(
         payload.get('startup') or {},
         phase='complete' if complete else 'stopped',
         message='任务已完成' if complete else '任务未完整完成')
-    with open(LIVE, 'w', encoding='utf-8') as handle:
-        json.dump(payload, handle, ensure_ascii=False)
+    if args.cleanup_success and args.success_registry:
+        try:
+            payload['successful_cleanup'] = compact_successful_accounts(
+                args.accounts, args.success_registry)
+        except Exception as exc:                                  # noqa: BLE001
+            payload['successful_cleanup'] = {
+                'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+    publish_live(payload, final=True)
     print(f'\n完成 {payload["done"]}/{payload["total"]}  '
           f'{payload["elapsed"]}s  {payload["rate"]} 条/秒 = '
           f'{payload["per_hour"]/10000:.1f} 万/小时  CPU {payload["cpu_cores"]} 核 '
