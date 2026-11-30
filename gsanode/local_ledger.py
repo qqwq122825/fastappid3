@@ -723,12 +723,12 @@ class ByteResultLedger:
         finally:
             reader.close()
 
-    def page(self, status='all', query='', limit=60, skip=0):
-        """Return one bounded public page without scanning JSONL or the source.
+    def page(self, status='all', query='', limit=60, skip=0, with_password=False):
+        """Return one bounded page without scanning JSONL or the source.
 
         ``byte_terminal`` is the fact index.  Passwords stay in the private
-        payload used for recovery and are never returned by this UI-facing
-        projection.
+        payload used for recovery; ``with_password=True`` is only for the local
+        console list and the explicit export, where 账号----密码 must line up.
         """
         limit, skip = int(limit), int(skip)
         if not 1 <= limit <= 500 or skip < 0:
@@ -753,7 +753,8 @@ class ByteResultLedger:
         public = []
         for offset, row_status, email, payload in rows:
             value = json.loads(payload)
-            value.pop('password', None)
+            if not with_password:
+                value.pop('password', None)
             value.setdefault('email', email)
             value.setdefault('status', row_status)
             value.setdefault('line_start_offset', offset)
@@ -761,7 +762,8 @@ class ByteResultLedger:
         return {'total': int(total), 'skip': skip, 'limit': limit, 'rows': public}
 
     @classmethod
-    def page_existing(cls, path, status='all', query='', limit=60, skip=0):
+    def page_existing(cls, path, status='all', query='', limit=60, skip=0,
+                      with_password=False):
         """Read a live ledger page without acquiring its single-writer lock."""
         limit, skip = int(limit), int(skip)
         if not 1 <= limit <= 500 or skip < 0:
@@ -790,7 +792,8 @@ class ByteResultLedger:
         public = []
         for offset, row_status, email, payload in rows:
             value = json.loads(payload)
-            value.pop('password', None)
+            if not with_password:
+                value.pop('password', None)
             value.setdefault('email', email)
             value.setdefault('status', row_status)
             value.setdefault('line_start_offset', offset)

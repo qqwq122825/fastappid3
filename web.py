@@ -67,13 +67,22 @@ EXPORT_STATUS_LABELS = {
     'need_2fa': '双重验证', 'not_found': '不存在',
     'timeout': '超时', 'other': '其他',
     'duplicate_skipped': '同邮箱已跳过',
+    'undetermined': '未判定', 'error': '错误', 'need_mac': '需MAC',
 }
+# 导出用的稳定分类顺序：先业务结论，再异常，最后未判定。
+EXPORT_STATUS_ORDER = (
+    'valid', 'wrong_password', 'locked', 'security_lock', 'not_active',
+    'need_2fa', 'need_mac', 'not_found', 'timeout', 'duplicate_skipped',
+    'undetermined', 'error',
+)
+# 明细 CSV 只保留四列，便于直接贴表或再加工。
+EXPORT_DETAIL_FIELDS = ('账号', '密码', '分类', '说明')
 
 
 def export_filenames(want, fmt, exported_at):
     """Return a safe header fallback and a Chinese browser download name."""
     safe_status = re.sub(r'[^a-zA-Z0-9_-]', '_', want or 'all')[:80]
-    extension = 'csv' if fmt == 'csv' else 'txt'
+    extension = 'csv' if fmt == 'csv' else ('zip' if fmt == 'zip' else 'txt')
     kind_ascii = 'details' if fmt == 'csv' else 'accounts'
     ascii_name = f'export-{kind_ascii}-{safe_status}-{exported_at}.{extension}'
     label = EXPORT_STATUS_LABELS.get(str(want or 'all'), str(want or 'all'))
@@ -84,6 +93,107 @@ def export_filenames(want, fmt, exported_at):
                  f'{exported_at[9:11]}-{exported_at[11:13]}-{exported_at[13:15]}')
     kind = '明细' if fmt == 'csv' else '账号'
     return ascii_name, f'{stamp}_{label}_{kind}.{extension}'
+
+
+def _export_status_label(status):
+    value = str(status or '')
+    return EXPORT_STATUS_LABELS.get(value, value or '未分类')
+
+
+def _iter_ledger_export_rows(descriptor, want):
+    """流式读取一个结果账本，并保留私有的 password 列。
+
+    只有显式导出接口走这里；分页与 JSONL 视图继续屏蔽 password。
+    两种账本都只用 mode=ro 的独立连接，不取得 writer 所有权。
+    """
+    import sqlite3
+    from pathlib import Path
+    kind, ledger_path = descriptor
+    status_sql, params = _status_sql(want)
+    reader = sqlite3.connect(
+        Path(ledger_path).resolve().as_uri() + '?mode=ro', uri=True, timeout=1)
+    try:
+        if kind == 'byte':
+            cursor = reader.execute(
+                "SELECT status,payload FROM byte_terminal WHERE kind='valid'" +
+                status_sql + ' ORDER BY line_start', list(params))
+            for status, payload in cursor:
+                try:
+                    row = json.loads(payload)
+                except (ValueError, TypeError):
+                    continue
+                row.setdefault('status', status)
+                yield row
+        else:
+            cursor = reader.execute(
+                'SELECT payload FROM results WHERE 1=1' + status_sql +
+                ' ORDER BY row_id', list(params))
+            for (payload,) in cursor:
+                try:
+                    row = json.loads(payload)
+                except (ValueError, TypeError):
+                    continue
+                yield row
+    finally:
+        reader.close()
+
+
+def _ledger_status_names(descriptor):
+    """返回一个账本里实际存在的分类集合。"""
+    import sqlite3
+    from pathlib import Path
+    kind, ledger_path = descriptor
+    try:
+        reader = sqlite3.connect(
+            Path(ledger_path).resolve().as_uri() + '?mode=ro', uri=True, timeout=1)
+    except sqlite3.DatabaseError:
+        return set()
+    try:
+        if kind == 'byte':
+            cursor = reader.execute(
+                "SELECT DISTINCT status FROM byte_terminal WHERE kind='valid'")
+        else:
+            cursor = reader.execute('SELECT DISTINCT status FROM results')
+        return {str(value) for (value,) in cursor if value}
+    except sqlite3.DatabaseError:
+        return set()
+    finally:
+        reader.close()
+
+
+def _export_categories(descriptors, want):
+    """需要导出的具体分类，顺序稳定。"""
+    want = str(want or 'all')
+    if want != 'all':
+        return [want]
+    found = set()
+    for descriptor in descriptors:
+        found |= _ledger_status_names(descriptor)
+    ordered = [status for status in EXPORT_STATUS_ORDER if status in found]
+    ordered.extend(sorted(found - set(ordered)))
+    return ordered
+
+
+def _export_account_line(row):
+    """一行 账号----密码；缺账号或缺密码的行不出现在账号导出里。"""
+    email = str(row.get('email') or '').strip()
+    password = str(row.get('password') or '')
+    if not email or not password:
+        return None
+    return email + '----' + password + '\n'
+
+
+def _export_detail_cells(row):
+    detail = row.get('detail') or row.get('error') or row.get('message') or ''
+    text = ' '.join(str(detail).split())
+    return (str(row.get('email') or ''), str(row.get('password') or ''),
+            _export_status_label(row.get('status')), text[:120])
+
+
+def _export_part_name(status, rows):
+    label = re.sub(r'[\\/:*?"<>|\r\n]+', '_', _export_status_label(status))
+    label = (label or '未分类')[:40]
+    return f'{label}({rows}).txt'
 
 
 def _read_text(path):
@@ -968,7 +1078,7 @@ def _dense_result_page_existing(path, want, query, limit, skip):
     public = []
     for row_id, status, email, payload in rows:
         value = json.loads(payload)
-        value.pop('password', None)
+        # 列表要能直接核对 账号----密码，因此保留私有 password 列。
         value.setdefault('source_row_id', row_id)
         value.setdefault('status', status)
         value.setdefault('email', email)
@@ -984,7 +1094,8 @@ def _result_ledger_page(descriptor, want, query, limit, skip):
         return _dense_result_page_existing(path, want, query, limit, skip)
     from gsanode import ByteResultLedger
     page = ByteResultLedger.page_existing(
-        path, status=want, query=query, limit=max(1, int(limit)), skip=skip)
+        path, status=want, query=query, limit=max(1, int(limit)), skip=skip,
+        with_password=True)
     stat_result = os.stat(path)
     page['revision'] = (
         f'byte:{stat_result.st_mtime_ns}:{stat_result.st_size}')
@@ -2559,10 +2670,13 @@ class Handler(BaseHTTPRequestHandler):
                 'has_prev': page > 1, 'has_next': page < pages}
 
     def _export(self, want, fmt, task_id=''):
-        """按状态筛选导出账号。只保留 邮箱----密码 两列，不带其他信息。
+        """导出结果：账号导出是 账号----密码，明细导出是四列 CSV。
 
+        want='all' 时账号导出按分类打包（每类一个 txt），明细导出是一条 CSV。
         同样按 STATE['started'] 限定在本轮任务范围内。
         """
+        want = str(want or 'all').strip() or 'all'
+        fmt = 'csv' if str(fmt or '').strip() == 'csv' else 'txt'
         task_id = str(task_id or '').strip()
         if task_id and not _TASK_ID_RE.fullmatch(task_id):
             return self._json({'error': '历史任务标识无效'})
@@ -2593,93 +2707,109 @@ class Handler(BaseHTTPRequestHandler):
         except RuntimeError as exc:
             return self._json({'error': str(exc)})
         if paths and all(descriptors):
-            if fmt == 'txt' and any(kind == 'byte' for kind, _ in descriptors):
-                return self._json({
-                    'error': ('当前字节任务的账号密码导出尚未启用安全只读索引；'
-                              '请使用“导出明细”CSV，或等待任务迁移')})
             return self._export_ledgers(paths, want, fmt, descriptors)
         return self._json({
             'error': ('结果索引未就绪，已拒绝扫描源账号文件；'
-                      '请等待当前分片建立索引，历史任务需先迁移')})
+                      '请等待当前分片建立索引，历史任务需先迁移；'
+                      '旧任务没有耐久索引，已禁用大文件无界导出')})
 
     def _export_ledgers(self, paths, want, fmt, descriptors=None):
-        """Spool a bounded-memory export from durable result ledgers."""
+        """写出简化后的本地导出：分类账号----密码，或四列明细 CSV。"""
         import csv as _csv
         import shutil as _shutil
-        import sqlite3 as _sqlite3
         import tempfile as _tempfile
-        from pathlib import Path as _Path
+        import zipfile as _zipfile
         from datetime import datetime, timedelta, timezone
-        from gsanode import ByteResultLedger
         exported_at = datetime.now(timezone(timedelta(hours=8))).strftime(
             '%Y%m%d-%H%M%S')
-        suffix = '.csv' if fmt == 'csv' else '.txt'
         export_dir = os.path.join(HERE, 'data')
         os.makedirs(export_dir, exist_ok=True)
-        descriptor, temp_path = _tempfile.mkstemp(
-            prefix='.export-', suffix=suffix, dir=export_dir)
-        os.close(descriptor)
-        descriptors = descriptors or [_resolve_result_ledger(path) for path in paths]
+        descriptors = [item for item in
+                       (descriptors or [_resolve_result_ledger(path)
+                                        for path in paths]) if item]
+        spool = []
+
+        def _spool(suffix):
+            handle, path = _tempfile.mkstemp(
+                prefix='.export-', suffix=suffix, dir=export_dir)
+            os.close(handle)
+            spool.append(path)
+            return path
+
+        def _rows(status):
+            for item in descriptors:
+                yield from _iter_ledger_export_rows(item, status)
+
+        body = None
+        payload_kind = 'txt'
+        label_status = want
+        written = 0
+        skipped = 0
         try:
-            with open(temp_path, 'w', encoding='utf-8', newline='') as output:
-                writer = None
-                fields = ('email', 'status', 'attempts', 'http', 'ec', 'ms',
-                          'slot', 'device_id', 'device_uses', 'device_limit',
-                          'detail', 'retry_reason', 'proxy_changed',
-                          'proxy_change_count', 'proxy_entries', 'retry_ip_ms',
-                          'ip_wait_none')
-                if fmt == 'csv':
-                    writer = _csv.writer(output); writer.writerow(fields)
-                for kind, ledger_path in descriptors:
-                    if kind == 'byte':
-                        rows = ByteResultLedger.iter_results_existing(
-                            ledger_path, want)
-                    else:
-                        status_sql, params = _status_sql(want)
-                        reader = _sqlite3.connect(
-                            _Path(ledger_path).resolve().as_uri() + '?mode=ro',
-                            uri=True, timeout=1)
-                        cursor = reader.execute(
-                            'SELECT payload FROM results WHERE 1=1' + status_sql +
-                            ' ORDER BY row_id', params)
-                        def dense_rows(cursor=cursor, reader=reader):
-                            try:
-                                for (payload,) in cursor:
-                                    yield json.loads(payload)
-                            finally:
-                                reader.close()
-                        rows = dense_rows()
-                    for row in rows:
-                        if writer is not None:
-                            writer.writerow([
-                                json.dumps(row.get(key), ensure_ascii=False)
-                                if isinstance(row.get(key), (list, dict))
-                                else row.get(key, '') for key in fields])
-                        else:
-                            email = str(row.get('email') or '')
-                            password = str(row.get('password') or '')
-                            if email:
-                                output.write(email + '----' + password + '\n')
-                output.flush(); os.fsync(output.fileno())
-            size = os.path.getsize(temp_path)
-            ctype = ('text/csv; charset=utf-8' if fmt == 'csv'
-                     else 'text/plain; charset=utf-8')
-            name, display_name = export_filenames(want, fmt, exported_at)
+            if fmt == 'csv':
+                body = _spool('.csv')
+                payload_kind = 'csv'
+                with open(body, 'w', encoding='utf-8', newline='') as output:
+                    writer = _csv.writer(output)
+                    writer.writerow(EXPORT_DETAIL_FIELDS)
+                    for row in _rows(want):
+                        writer.writerow(_export_detail_cells(row))
+                        written += 1
+                    output.flush(); os.fsync(output.fileno())
+            else:
+                parts = []
+                for status in _export_categories(descriptors, want):
+                    part = _spool('.txt')
+                    lines = 0
+                    with open(part, 'w', encoding='utf-8', newline='') as output:
+                        for row in _rows(status):
+                            line = _export_account_line(row)
+                            if line is None:
+                                skipped += 1
+                                continue
+                            output.write(line)
+                            lines += 1
+                        output.flush(); os.fsync(output.fileno())
+                    written += lines
+                    if lines:
+                        parts.append((status, part, lines))
+                if len(parts) > 1:
+                    body = _spool('.zip')
+                    with _zipfile.ZipFile(body, 'w',
+                                          _zipfile.ZIP_DEFLATED) as bundle:
+                        for status, part, lines in parts:
+                            bundle.write(
+                                part, arcname=_export_part_name(status, lines))
+                    payload_kind = 'zip'
+                elif parts:
+                    body = parts[0][1]
+                    label_status = parts[0][0]
+                else:
+                    body = _spool('.txt')
+            size = os.path.getsize(body)
+            ctype = {'csv': 'text/csv; charset=utf-8',
+                     'txt': 'text/plain; charset=utf-8',
+                     'zip': 'application/zip'}[payload_kind]
+            name, display_name = export_filenames(
+                label_status, payload_kind, exported_at)
             from urllib.parse import quote as _quote
             self.send_response(200)
             self.send_header('Content-Type', ctype)
             self.send_header(
                 'Content-Disposition', f'attachment; filename="{name}"')
             self.send_header('X-Export-Filename', _quote(display_name, safe=''))
+            self.send_header('X-Export-Count', str(written))
+            self.send_header('X-Export-Skipped', str(skipped))
             self.send_header('Content-Length', str(size))
             self.end_headers()
-            with open(temp_path, 'rb') as source:
+            with open(body, 'rb') as source:
                 _shutil.copyfileobj(source, self.wfile, length=1024 * 1024)
         finally:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
+            for path in spool:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
     def _authorized(self):
         """只接受名称和值均完整匹配的登录 Cookie。"""
@@ -3116,6 +3246,8 @@ font-feature-settings:"tnum" 1,"lnum" 1}
 .b-blue{background:#dbeafe;color:#1e40af}
 .scroll{max-height:520px;max-width:100%;overflow:auto}
 .result-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.tbl td.pass{font-size:12px;user-select:all;max-width:170px;overflow:hidden;
+text-overflow:ellipsis;white-space:nowrap;color:#334155}
 .export-progress{display:none;align-items:center;gap:7px;min-width:190px;color:var(--dim);
 font-size:11px}.export-progress.show{display:flex}.export-progress .track{position:relative;
 width:92px;height:6px;border-radius:999px;background:#e5e7eb;overflow:hidden}
@@ -3318,8 +3450,8 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
             <option value="timeout">超时</option>
             <option value="other">其他（未归类 + 错误）</option>
           </select>
-          <button class="btn ghost" id="expTxt" style="padding:5px 12px;font-size:12px">导出账号</button>
-          <button class="btn ghost" id="expCsv" style="padding:5px 12px;font-size:12px">导出明细</button>
+          <button class="btn ghost" id="expTxt" style="padding:5px 12px;font-size:12px"
+            title="直接导出 账号----密码；选「全部结果」时按分类打包成一个 ZIP，每类一个 txt">导出账号</button>
           <span id="exportHint" class="muted" style="font-size:12px"></span>
           <span id="exportProgress" class="export-progress" role="status" aria-live="polite">
             <span class="track"><i></i></span><span id="exportProgressText">准备导出</span>
@@ -3332,14 +3464,15 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
       <div class="scroll">
         <table class="tbl">
           <thead><tr>
-            <th style="width:52px">#</th><th>账号</th><th style="width:110px">状态</th>
+            <th style="width:52px">#</th><th>账号</th>
+            <th style="width:170px">密码</th><th style="width:110px">状态</th>
             <th style="width:80px">耗时（秒）</th><th style="width:80px">CPU</th>
             <th style="width:60px">设备</th><th style="width:82px">设备ID</th>
             <th style="width:72px">使用</th><th style="width:70px">HTTP</th>
             <th style="width:80px">业务码</th><th style="width:190px">Web复核</th>
             <th>原因（Apple 原文）</th><th style="width:260px">超时详情</th>
           </tr></thead>
-          <tbody id="rows"><tr><td colspan="13" style="text-align:center;color:#9ca3af;padding:24px">
+          <tbody id="rows"><tr><td colspan="14" style="text-align:center;color:#9ca3af;padding:24px">
             还没有结果</td></tr></tbody>
         </table>
       </div>
@@ -4018,6 +4151,12 @@ for(const id of TASK_CHECK_FIELDS){
 let EXPORT_TIMER = null;
 let EXPORT_HIDE_TIMER = null;
 let EXPORT_STARTED_AT = 0;
+function setExportBusy(busy){
+  for(const id of ['expTxt', 'expCsv']){
+    const button = $(id);
+    if(button) button.disabled = busy;
+  }
+}
 function startExportProgress(){
   clearTimeout(EXPORT_HIDE_TIMER);
   clearInterval(EXPORT_TIMER);
@@ -4025,7 +4164,7 @@ function startExportProgress(){
   const box = $('exportProgress');
   box.className = 'export-progress show';
   $('exportProgressText').textContent = '正在准备 · 0秒';
-  $('expTxt').disabled = true; $('expCsv').disabled = true;
+  setExportBusy(true);
   EXPORT_TIMER = setInterval(()=>{
     const elapsed = Math.max(0, Math.floor((Date.now()-EXPORT_STARTED_AT)/1000));
     $('exportProgressText').textContent = `正在准备 · ${elapsed}秒`;
@@ -4036,7 +4175,7 @@ function finishExportProgress(kind, message){
   const box = $('exportProgress');
   box.className = `export-progress show ${kind}`;
   $('exportProgressText').textContent = message;
-  $('expTxt').disabled = false; $('expCsv').disabled = false;
+  setExportBusy(false);
   EXPORT_HIDE_TIMER = setTimeout(()=>{ box.className='export-progress'; }, 5000);
 }
 async function exportAs(fmt){
@@ -4057,22 +4196,26 @@ async function exportAs(fmt){
     const blob = await response.blob();
     let filename = response.headers.get('X-Export-Filename') || '';
     try{ filename = decodeURIComponent(filename); }catch(e){}
-    if(!filename) filename = `账号导出-${Date.now()}.${fmt==='csv'?'csv':'txt'}`;
+    const isZip = /\.zip$/i.test(filename) ||
+      String(response.headers.get('Content-Type') || '').includes('zip');
+    const count = Number(response.headers.get('X-Export-Count') || 0) || 0;
+    const skipped = Number(response.headers.get('X-Export-Skipped') || 0) || 0;
+    if(!filename) filename = `账号导出-${Date.now()}.${fmt==='csv'?'csv':(isZip?'zip':'txt')}`;
     const objectUrl = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = objectUrl; a.download = filename;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(()=>URL.revokeObjectURL(objectUrl), 1000);
-    $('exportHint').textContent = `已导出：${filename}`;
-    finishExportProgress('done', '导出完成');
-    setTimeout(()=>{ $('exportHint').textContent = ''; }, 3000);
+    const skippedText = skipped ? `，跳过无密码 ${num(skipped)} 条` : '';
+    $('exportHint').textContent = `已导出：${filename}（${num(count)} 条${skippedText}）`;
+    finishExportProgress('done', `导出完成 · ${num(count)} 条`);
+    setTimeout(()=>{ $('exportHint').textContent = ''; }, 4000);
   }catch(error){
     $('exportHint').textContent = `导出失败：${error.message || error}`;
     finishExportProgress('error', '导出失败');
   }
 }
 $('expTxt').onclick = () => exportAs('txt');
-$('expCsv').onclick = () => exportAs('csv');
 $('filter').onchange = () => {
   const want = $('filter').value;
   RESULT_PAGE = 1;
@@ -4475,9 +4618,13 @@ function rowHtml(r, idx){
   const deviceOver = deviceLimit > 0 && deviceUses > deviceLimit;
   const deviceUseText = Number.isFinite(deviceUses) && deviceUses > 0
     ? `${deviceUses}${deviceLimit > 0 ? '/'+deviceLimit : ''}` : '--';
+  const secret = r.password == null || r.password === ''
+    ? '<span style="color:#cbd5e1">--</span>'
+    : `<span title="点一下复制" style="font-family:ui-monospace,Menlo,monospace">${esc(r.password)}</span>`;
   return `<tr>
     <td class="mono">${esc(idx)}</td>
     <td>${esc(String(r.email||'').slice(0,32)||'--')}</td>
+    <td class="pass">${secret}</td>
     <td><span class="badge ${cls(st)}">${esc(statusLabel(st))}</span>${att}</td>
     <td class="mono">${seconds}</td>
     <td class="mono">${esc(r.cpu ?? r.thread_cpu_ms ?? '--')}</td>
@@ -4628,7 +4775,7 @@ function renderRows(){
   const base = useHist ? Math.max(0, Number(HIST.total||0) - (RESULT_PAGE-1)*100)
                        : ((LAST && LAST.done) || 0);
   $('rows').innerHTML = rec.length ? rec.map((r,i)=>rowHtml(r, base - i)).join('')
-    : `<tr><td colspan="13" style="text-align:center;color:#9ca3af;padding:24px">
+    : `<tr><td colspan="14" style="text-align:center;color:#9ca3af;padding:24px">
         ${useHist ? '这个分类下还没有记录' : '还没有结果'}</td></tr>`;
 }
 

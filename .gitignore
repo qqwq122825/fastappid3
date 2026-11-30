@@ -30,6 +30,9 @@ test_iplist.py
 test_proxy_google.py
 web-1proc.py
 
+# 本轮导出简化的本地验收副本（基线/修改/回滚证据，不进 Git）
+/VERIFY_EXPORT_SIMPLE_20261130/
+
 # 本地大文件压测与验证工件（不得推送到 Git）
 /loop_1G.txt
 /gen_1g.py

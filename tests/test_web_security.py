@@ -756,7 +756,7 @@ new vm.Script(input.source, {filename: 'web-inline.js'}).runInContext(context);
 
     def test_timeout_detail_records_only_real_entry_changes(self):
         self.assertIn('超时详情', web.PAGE)
-        self.assertIn('colspan="13"', web.PAGE)
+        self.assertIn('colspan="14"', web.PAGE)
         self.assertIn('已换入口 1 次', self.rendered['timeoutChanged'])
         self.assertIn('重试 2 次', self.rendered['timeoutChanged'])
         self.assertIn('入口未变', self.rendered['timeoutSame'])

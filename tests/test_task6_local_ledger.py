@@ -135,7 +135,9 @@ class Task6LocalLedgerTest(unittest.TestCase):
                 [str(result)], 'timeout', '', 1, 2)
             self.assertEqual(2, page['total'])
             self.assertEqual(1, len(page['rows']))
-            self.assertNotIn('password', page['rows'][0])
+            # 结果表要能直接看到 账号----密码，因此列表行保留 password；
+            # JSONL 投影仍然脱敏（见 rebuild_jsonl 测试）。
+            self.assertEqual('p0', page['rows'][0]['password'])
             handler = object.__new__(web.Handler)
             handler.wfile = io.BytesIO()
             handler.send_response = lambda *args: None
