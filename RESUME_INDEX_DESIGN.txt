@@ -1,0 +1,30 @@
+新任务停止/继续索引设计
+===========================
+
+页面可以显示“已验证总数 verified_total”，但继续任务不应直接用这个数当起点。
+因为多线程会乱序完成：总共完成 100000 条时，前 100000 条中仍可能有少量在途空洞。
+
+每个任务保存：
+- task_id：原任务标识。
+- source_identity：原文件真实路径、大小、mtime_ns。
+- verified_total：所有已落盘结果数，用于页面显示。
+- safe_contiguous_row：从文件头开始没有任何空洞的连续完成行数。
+- safe_byte_offset：safe_contiguous_row 下一条完整行的字节偏移。
+- unknown_inflight：停止时已领取但未落盘的数量。
+- attempt_no：第几次继续。
+
+写入规则：
+1. 工作线程完成一条后，先把结果提交到 SQLite，再计为已验证。
+2. 每累计 1000 条或每 5 秒更新一次检查点；点击停止时必须再强制写一次。
+3. safe_contiguous_row 只能跨过已落盘的连续行，不能因为后面行完成就跳过空洞。
+4. 检查点用临时文件 + os.replace 原子更新。
+
+继续规则：
+1. 先校验 source_identity，源文件变化就拒绝套用旧索引。
+2. 优先从 safe_byte_offset 继续，不需要从文件头重新数 10 万行。
+3. unknown_inflight 不视为完成，继续时允许重新验证。
+4. 如只有简单行数索引，则从 max(0, verified_total-overlap_lines) 开始；overlap_lines 建议 1000~10000。
+
+例子：
+verified_total=100000，safe_contiguous_row=99240，safe_byte_offset=4312058，unknown_inflight=760。
+页面显示“已验证 10 万”；真正继续从字节 4312058（约第 99240 行）开始，不会漏掉 760 条空洞/在途任务。

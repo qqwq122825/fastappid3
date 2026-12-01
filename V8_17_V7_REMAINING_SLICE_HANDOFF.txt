@@ -1,0 +1,49 @@
+V8.17 / V7 剩余账号切片交接说明
+=================================
+日期：2026-12-02（Asia/Shanghai）
+
+一、交付目的
+给定当时使用的原始账号 TXT（可约 2GB）和 V7 的 data 文件夹，自动识别
+V7 大约已完成数量 N，并生成从原文件第 N+1 行到 EOF 的剩余账号文件。
+原始 TXT、V7 SQLite、live-pN.json 和 source-indexes 均只读。
+
+二、Windows 使用方法
+1. 将本工具覆盖解压到 V7 根目录，保留 tools 子目录。
+2. 双击 prepare-v7-remaining.bat。
+3. 拖入原始账号 TXT，按 Enter。
+4. 拖入 V7 的整个 data 文件夹，按 Enter。
+5. 输出位于原始 TXT 旁：原文件名-V7剩余范围.txt；同时生成 .summary.json。
+
+三、当前快速路径
+1. 优先读取 data/live-p0.json...live-pN.json，合计每个进程的 done，避免扫描
+   数千万条 SQLite；缺少快照时才回退到 SQLite。
+2. 优先读取 data/source-indexes/*.fidx。仅当索引 source_size 与当前原文件一致，
+   且 total_valid==physical_lines、无空行/格式错误/超长行时，使用最近稀疏检查点。
+3. 从检查点字节位置只扫描最后不足约一个 checkpoint 间隔的行，再复制至 EOF。
+4. 索引缺失或不兼容时才从原文件开头顺序定位。
+
+四、界面阶段
+[1/3] 显示 V7 大约已完成 N 条。
+[2/3] 显示使用 V7 行索引跳到的检查点，或说明无可用索引、从头定位。
+[3/3] 定位完成后复制剩余内容。
+
+五、边界与安全
+- 默认是“大概范围”：已完成 N 条即跳过前 N 个物理行，从第 N+1 行输出。
+- 拖拽启动器允许 source_generation_id 因复制/改名而不同，但会显示警告。
+- 如担心并发停止时有少量未落盘任务，可手工加 --overlap-lines 10000。
+- 只含 winners 的成功账号库不能代表全部已验证账号，工具会拒绝单独使用它。
+- Python API 默认仍严格检查源身份；放宽只由近似切片启动器显式开启。
+
+六、主要文件
+prepare-v7-remaining.bat                 Windows 拖拽入口
+ tools/prepare_v7_remaining.py            识别、索引跳转和切片实现
+V7_REMAINING_SLICE_README.txt             用户操作说明
+RESUME_INDEX_DESIGN.txt                   后续任务停止/继续索引设计
+V8_17_V7_REMAINING_SLICE_HANDOFF.txt      本交接说明
+ tests/test_v7_remaining_slice.py          专项回归测试
+
+七、验证状态
+- 专项 + V8.17 恢复/上传相关回归：28 项通过。
+- 功能夹具：20,000 行、done=16,247、索引检查点=10,000；输出首行准确为
+  u16247----p16247，输出行数 3,753。
+- 完整验证证据位于交付目录外层 VERIFICATION.txt。
