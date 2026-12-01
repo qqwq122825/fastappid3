@@ -50,3 +50,5 @@ V8_17_V7_REMAINING_SLICE_HANDOFF.txt      本交接说明
 
 八、单账号校验流程
 详见 SINGLE_ACCOUNT_VALIDATION_FLOW.md，包含设备注册、公共头、GSA、IDMSA 二次复核、地址与协议。
+
+设备多版本画像设计：设备画像版本池设计说明.md。

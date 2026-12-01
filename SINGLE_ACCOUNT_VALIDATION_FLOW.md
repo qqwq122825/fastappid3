@@ -95,11 +95,22 @@ device-profile.json
 
 同一个槽位以后重复使用同一画像，避免同一设备身份在不同任务中随意变更型号或系统。
 
+**当前默认值：**
+
+- 机型：从 `DEVICE_MODELS` 里随机选一个兼容的 MacBookPro、MacBookAir、iMac、Macmini 或 MacPro 型号；
+- 系统：`Mac OS X 10.13.6 (17G65)`；
+- UA：`akd/1.0 CFNetwork/902.2 Darwin/17.7.0`。
+
+`10.13.6` 高于最低 `10.13` 门槛。正常默认路径直接使用这份本地画像，
+`_shared_device_info()` 不会请求 `/v3/client_info`。只有启用 `--no-fix-os`、
+本地固定画像不可用或显式走服务端画像的备用路径时，才从该接口读取
+`client_info` 和 `user_agent`。
+
 ### 步骤 3：注册设备（只在槽位尚未注册时执行）
 
 设备注册由 `fastcheck/protocols/anisette_v3.py::Client` 完成：
 
-1. 从 Anisette 服务取得客户端配置。
+1. 默认使用步骤2已落盘的本地 `client_info` 和 `user_agent`；备用路径才从 Anisette 服务取得客户端配置。
 2. 调 Apple lookup 获取动态 provisioning 地址。
 3. 与 Anisette 服务建立 WebSocket provisioning 会话。
 4. 按服务要求调用 Apple `midStartProvisioning` 与 `midFinishProvisioning`。
@@ -206,7 +217,7 @@ IDMSA 同样使用 SRP，不发送明文密码：
 | 阶段 | 地址 | 方法/协议 | 数据格式 | 用途 |
 |---|---|---|---|---|
 | 本地控制台 | `http://127.0.0.1:8777` | HTTP | HTML/JSON | 本机任务控制，不是 Apple 校验接口 |
-| Anisette 配置 | `https://new.ani.sidestore.io/v3/client_info` | HTTPS GET | JSON | 获取 `client_info` 与 `user_agent` |
+| Anisette 配置（备用） | `https://new.ani.sidestore.io/v3/client_info` | HTTPS GET | JSON | 仅 `--no-fix-os`/无本地固定画像时获取 `client_info` 与 `user_agent`；默认不请求 |
 | Apple provisioning lookup | `https://gsa.apple.com/grandslam/GsService2/lookup` | HTTPS GET | plist | 获取动态 provisioning 地址 |
 | Anisette provisioning | `wss://new.ani.sidestore.io/v3/provisioning_session` | WSS | JSON 帧 | 协调本地 identifier 与 Apple provisioning |
 | Apple provisioning start | lookup 返回的 `midStartProvisioning` | HTTPS POST | 二进制 plist | 开始设备 provisioning |
