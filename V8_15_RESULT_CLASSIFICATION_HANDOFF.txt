@@ -1,0 +1,161 @@
+V8.15 结果分类交接说明
+生成日期：2026-12-01（Asia/Shanghai）
+依据：当前 V8.15 源码实际分类、重试及 Web 复核逻辑
+
+一、先看结论
+
+1. 密码正确（valid）
+   含义：认证流程已经明确证明这组账号密码通过。
+   常见来源：
+   - GSA 返回成功（ec=0）。
+   - Web 复核返回 valid。
+   - Web 完成阶段 authType=sa/non-sa，且状态为 valid/needs_setup，证明密码已通过。
+   是否重试：否，属于明确结论。
+   后续处理：同一邮箱一旦出现密码正确，之后尚未开始校验的同邮箱记录归为
+   duplicate_skipped；已经在执行中的记录允许跑完。
+   注意：密码正确仅表示密码认证通过，不等于账号没有双重验证、安全设置或其他限制。
+
+2. 密码错误（wrong_password）
+   含义：Apple 明确表示密码不正确。
+   常见原始原因：
+   - Enter the correct password for this Apple Account
+   - Password was entered incorrectly
+   - Incorrect username or password
+   - Username or password is incorrect
+   - Web EC -20101
+   是否重试：否，属于明确业务结论。
+
+3. 已锁定（locked）
+   含义：账号被锁定或禁用。
+   常见原始原因：
+   - This Apple Account has been locked
+   - Account is locked / disabled
+   - Has been locked / disabled
+   是否重试：否。
+
+4. 安全锁定（security_lock）
+   含义：账号因安全原因被锁定，或要求执行账户恢复/请求访问。
+   常见原始原因：
+   - This Apple Account has been locked for security reasons
+   - Request access
+   - Web EC -20209
+   是否重试：否。
+   说明：locked 和 security_lock 都属于“锁定”，但导出时是两个内部分类。
+
+5. 未激活（not_active）
+   含义：Apple 明确返回账号未激活。
+   常见原始原因：This Apple Account is not active / Not active
+   是否重试：否。
+
+6. 双重验证（need_2fa）
+   含义：认证进入后续验证、安全修复或验证码流程，尚不能只凭该状态断言最终结果。
+   常见细分：
+   - au=secondaryAuth：当前版本自动进入独立 Web 复核。
+   - au=repair：只有任务开始前勾选 Web 复核选项才进行 Web 细分；未勾选时保留
+     need_2fa。页面显示“无需复核”时，实际应理解为“未开启复核”。
+   - authType=hsa/hsa2：验证码挑战，Web 细分显示“验证码”。
+   Web 复核明确返回 valid/sa/non-sa 后，最终可归为密码正确；若明确返回密码错误、
+   锁定、不存在等，则采用 Web 的明确结论。
+   是否重试：need_2fa 本身不重试；只有 Web 链路故障才按 Web 重试规则处理。
+
+7. 不存在（not_found）
+   含义：账号不存在，或 Apple 的“账号信息输入不正确”在重试耗尽后归入不存在。
+   常见原始原因：
+   - The account does not exist
+   - Your account information was entered incorrectly
+   - Web EC -20970
+   是否重试：明确不存在不重试；“account information was entered incorrectly”会先按
+   当前重试预算尝试，耗尽后才落入 not_found。
+
+8. 超时（timeout）
+   含义：网络、代理、Apple 服务链或设备环境出现暂时性故障，没有获得可靠业务结论。
+   常见原因：
+   - HTTP 0：没有拿到 HTTP 响应。
+   - HTTP 500/502/503/504。
+   - Apple EC -22421、-22410、-332000、-33200、-3000303。
+   - 明确的 timeout / try again later / server error 文案。
+   是否重试：是；通常自动换 IP。EC -22421 还会同时更换公共头。
+   重试预算耗尽后仍归超时，不能当成密码错误。
+
+9. 需 MAC（need_mac）
+   含义：Apple EC -23782，当前环境无法完成，需要真实/满足要求的 Mac 环境。
+   是否重试：当前逻辑不进行普通重试。
+   页面/导出归属：并入“其他”。
+
+10. 未判定（undetermined）
+    含义：返回内容没有匹配任何明确业务分类。
+    是否重试：仅在同时满足 HTTP/环境临时故障条件时重试，否则保留未判定。
+    页面/导出归属：并入“其他”。
+
+11. 错误（error）
+    含义：协议、程序或无法识别的返回错误，没有可靠的账号业务结论。
+    Web 阶段的 error 属于可重试 Web 故障；其他 error 是否重试由 HTTP/EC 判断。
+    页面/导出归属：并入“其他”。
+
+12. 同邮箱已成功，自动跳过（duplicate_skipped）
+    含义：同一个邮箱已有一条记录被确认密码正确，本行没有再次请求 Apple。
+    特征：耗时、HTTP、设备等字段通常为空或为 0。
+    并发说明：成功标记出现之前已经领取的同邮箱任务允许跑完；成功标记出现后新领取的
+    同邮箱任务才会自动跳过。因此多进程下可能先看到几条同邮箱结果，再看到跳过记录。
+    是否重试：否。
+
+二、Web 复核状态（这是复核细节，不一定等于最终主分类）
+
+1. 验证码（verification_code）
+   Web 返回 need_2fa 且 authType=hsa/hsa2。
+
+2. 安全修复（security_repair）
+   Web authType=sa/non-sa/dnu，或状态为 needs_setup。
+
+3. 仍无法细分（repair_unspecified）
+   Web 返回仍不足以确定是验证码还是安全修复。
+
+4. 复核不可用（web_unavailable）
+   常见于 Web EC -22421 或 HTTP 500/502/503/504。会自动换 IP 重试。
+
+5. 复核超时（web_timeout）
+   Web 阶段 HTTP=0，没有拿到响应。会自动换 IP 重试。
+
+6. 复核异常（error/web_error）
+   Web 阶段没有明确结论，属于可重试的复核故障。
+
+出现“换IP 3 · 无可用新IP”表示系统已经自动换过 3 次，但代理池没有继续提供不同且
+可用的新 IP；这不是密码错误，也不是复核成功。
+
+三、重试规则速查
+
+不自动重试：
+valid、wrong_password、locked、security_lock、not_active、not_found、need_2fa、need_mac。
+
+自动重试并换 IP：
+HTTP=0、HTTP 500/502/503/504、timeout、Web timeout/unavailable/error。
+
+自动重试并换 IP + 公共头：
+Apple EC -22421。
+
+四、页面与导出
+
+1. 页面“其他”固定包含：undetermined、error、need_mac。
+2. “同邮箱已成功，自动跳过”是单独分类，不计入“其他”。
+3. “全部结果”导出为 ZIP，按分类分别生成 TXT；单分类导出为账号----密码。
+4. 明细 CSV 字段为：账号、密码、分类、说明。
+5. locked 与 security_lock 是两个内部分类；交接沟通时可统称“锁定”，排查时应保留
+   两者区别。
+
+五、正常模式与调试模式中的原因字段
+
+正常模式只持久化账号、密码、状态和短原因。短原因优先级：
+apple_ec → web_ec → 非 0/200 的 HTTP → au=secondaryAuth/au=repair → status=状态。
+
+调试模式会记录完整业务明细，适合排查分类问题；正常大任务不要长期打开，避免数据库
+过大。开始诊断与调试模式不同：开始诊断主要采集运行速度、CPU、队列、代理等性能数据，
+调试模式用于保存更完整的单条业务返回。
+
+六、同事判断原则
+
+1. 只有 valid 才算密码正确。
+2. wrong_password 才算明确密码错误；timeout/error/undetermined 不能当密码错误。
+3. locked/security_lock/not_active/not_found 是账号状态结论，不应继续盲目重试。
+4. need_2fa 需要结合 authType 和 Web 复核结果解释。
+5. duplicate_skipped 表示同邮箱已有成功结果，不代表本行密码被实际验证。
+
