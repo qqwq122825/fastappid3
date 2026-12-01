@@ -42,3 +42,5 @@ successful-accounts.sqlite3 中的 winners 只代表“成功账号”，不代�
 交接：V8_17_V7_REMAINING_SLICE_HANDOFF.txt 记录实现、快速路径、回退和验收结果。
 
 错误/结果分类交接：V8_15_RESULT_CLASSIFICATION_HANDOFF.txt。
+
+单账号校验协议交接：SINGLE_ACCOUNT_VALIDATION_FLOW.md。
