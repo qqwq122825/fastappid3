@@ -106,6 +106,8 @@ class TaskHistoryTests(unittest.TestCase):
         self.assertEqual(result['total'], 1)
         self.assertEqual(result['rows'][0]['file_count'], 2)
         self.assertEqual(result['rows'][0]['done'], 4)
+        self.assertEqual(result['rows'][0]['allowed_actions'], ['view', 'export'])
+        self.assertFalse(result['rows'][0]['can_resume'])
         self.assertNotIn('accounts', result['rows'][0])
         self.assertNotIn('/secret/', json.dumps(result))
 
@@ -168,9 +170,13 @@ class TaskHistoryTests(unittest.TestCase):
         self.assertIn('id="taskHistory"', web.PAGE)
         self.assertIn('id="currentResults"', web.PAGE)
         self.assertIn('task_id=', web.PAGE)
-        self.assertIn('id="selectAllTaskHistory"', web.PAGE)
-        self.assertIn('id="deleteSelectedTasks"', web.PAGE)
-        self.assertIn('data-select-task=', web.PAGE)
+        self.assertIn('data-open-task=', web.PAGE)
+        self.assertIn('data-export-task=', web.PAGE)
+        self.assertIn('仅查看和导出', web.PAGE)
+        self.assertIn('已完成 ${done} / 总数 ${total}', web.PAGE)
+        self.assertNotIn('id="selectAllTaskHistory"', web.PAGE)
+        self.assertNotIn('id="deleteSelectedTasks"', web.PAGE)
+        self.assertNotIn('data-delete-task=', web.PAGE)
 
 
 if __name__ == '__main__':

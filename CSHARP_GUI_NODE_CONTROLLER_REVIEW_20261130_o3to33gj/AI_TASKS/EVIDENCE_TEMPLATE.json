@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 2,
+  "phase": "P1_OR_P2",
+  "candidateCommit": null,
+  "environment": null,
+  "verdict": "NOT_RUN",
+  "runs": [],
+  "googleBatches": {
+    "G01": null,
+    "G10": null,
+    "G20": null
+  },
+  "hostPid": null,
+  "proxyVerdict": "NOT_RUN",
+  "uiVerdict": "NOT_RUN",
+  "artifacts": [],
+  "findings": [],
+  "note": "Actual evidence only. Per batch record configuredConcurrency,count,hostPid,observedPeak,requestEvents,httpOutcomes,raw logs and hashes. Never fill expected as observed."
+}

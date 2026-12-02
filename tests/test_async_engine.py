@@ -218,7 +218,7 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
         import run_mp
         self.assertTrue(run_mp.WORKER.endswith('simple.py'))
 
-    def test_single_process_uses_thread_worker(self):
+    def test_single_process_starts_immediately_while_index_builds(self):
         from pathlib import Path
         from unittest.mock import Mock, patch
         import web
@@ -239,7 +239,10 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
                 result = web.start_job(str(accounts), 2, 1)
             self.assertTrue(result['ok'])
             command = launch.call_args.args[0]
-            self.assertEqual('simple.py', Path(command[1]).name)
+            self.assertEqual('run_mp.py', Path(command[1]).name)
+            self.assertIn('--byte-stream', command)
+            self.assertEqual('1', command[command.index('--start-line') + 1])
+            self.assertNotIn('--source-index', command)
             for flag in ('--timeout', '--anisette-timeout',
                          '--register-timeout', '--web-timeout'):
                 self.assertEqual('20.0', command[command.index(flag) + 1])
@@ -251,7 +254,7 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
     def test_live_polling_does_not_overlap(self):
         import web
         self.assertIn('if(TICK_RUNNING) return', web.PAGE)
-        self.assertIn('controller.abort(), 4000', web.PAGE)
+        self.assertIn('controller.abort(), 30000', web.PAGE)
         self.assertNotIn('fetch(\'/api/live?t=\'+Date.now())).json()', web.PAGE)
 
     def test_missing_proxy_is_safe_to_record(self):
@@ -932,9 +935,9 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('startup.public_header_waiting', web.PAGE)
         self.assertIn('startup.threads_created', web.PAGE)
         self.assertIn('startup.business_inflight', web.PAGE)
-        self.assertIn('id="versionTag">v2026.11.30.2', web.PAGE)
-        self.assertEqual(2, web.PAGE.count("s>=60?Math.floor(s/60)+'分'+Math.ceil(s%60)+'秒'"))
-        self.assertIn('const MAX_UPLOAD_BYTES = 40 * 1024 * 1024 * 1024;', web.PAGE)
+        self.assertIn('id="versionTag">v2026.12.03.8.26', web.PAGE)
+        self.assertIn('function formatRemainingSeconds', web.PAGE)
+        self.assertIn('const MAX_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024;', web.PAGE)
         self.assertIn('if(file.size > MAX_UPLOAD_BYTES)', web.PAGE)
         self.assertIn('const UPLOAD_PART_BYTES = 64 * 1024 * 1024;', web.PAGE)
         self.assertIn("fetch('/api/upload/init'", web.PAGE)
@@ -1012,9 +1015,9 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result['ok'])
             self.assertEqual('device_scan', first['startup']['phase'])
             self.assertEqual(1, first['startup']['device_discovered'])
-            self.assertEqual(1, first['startup']['process_total'])
-            self.assertEqual(1, first['threads'])
-            self.assertEqual(1, first['total_threads'])
+            self.assertEqual(2, first['startup']['process_total'])
+            self.assertEqual(10, first['threads'])
+            self.assertEqual(20, first['total_threads'])
             self.assertEqual(0, first['startup']['proxy_fetched'])
             popen.assert_called_once()
             command = popen.call_args.args[0]
@@ -1059,7 +1062,9 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual('16', command[command.index('--processes') + 1])
             self.assertEqual(
                 '1000', command[command.index('--total-concurrency') + 1])
-            self.assertIn('--source-index', command)
+            self.assertIn('--byte-stream', command)
+            self.assertEqual('1', command[command.index('--start-line') + 1])
+            self.assertNotIn('--source-index', command)
 
     def test_small_account_batches_shrink_processes_and_child_threads(self):
         from argparse import Namespace

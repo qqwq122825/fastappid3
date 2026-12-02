@@ -357,6 +357,8 @@ class PreparationService:
             self._atomic_json(self._progress_path(source), {
                 "state": "preparing", "source_path": str(source),
                 "bytes_done": 0, "bytes_total": int(before.st_size),
+                "physical_lines": 0, "valid_total": 0,
+                "format_errors": 0, "empty_lines": 0,
                 "updated_at": time.time(),
             })
             try:
@@ -399,6 +401,8 @@ class PreparationService:
                 self._atomic_json(self._progress_path(source), {
                     "state": "preparing", "source_path": str(source),
                     "bytes_done": position, "bytes_total": size,
+                    "physical_lines": physical, "valid_total": valid,
+                    "format_errors": format_errors, "empty_lines": empty,
                     "updated_at": time.time(),
                 })
                 last_progress_bytes = position

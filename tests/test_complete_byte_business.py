@@ -58,7 +58,7 @@ def test_run_mp_byte_jobs_preserve_exact_threads_and_plan(tmp_path):
     assert ByteShardPlan.load(plan_path).fixed_plan_id == plan.fixed_plan_id
 
 
-def test_local_file_selection_does_not_call_preparation(tmp_path):
+def test_local_file_selection_starts_nonblocking_preparation(tmp_path):
     source = tmp_path / 'ten-gib.txt'
     source.write_text('A----1\n', encoding='utf-8')
     state = dict(web.STATE, accounts=web.DEFAULT_ACCOUNTS,
@@ -67,11 +67,16 @@ def test_local_file_selection_does_not_call_preparation(tmp_path):
          mock.patch.object(web, 'ACCOUNT_STATE', str(tmp_path / 'selected.json')), \
          mock.patch.object(web, 'STATE', state), \
          mock.patch.object(web, 'is_running', return_value=False), \
-         mock.patch.object(web, 'analyse_accounts',
-                           side_effect=AssertionError('must not index')):
+         mock.patch.object(web, 'analyse_accounts', return_value={
+             'path': str(source), 'name': source.name, 'size': source.stat().st_size,
+             'total': 0, 'valid_total': 0, 'format_error': 0,
+             'source_state': 'preparing', 'preparing': True,
+             'processed': 0, 'process_total': source.stat().st_size,
+         }) as analyse:
         result = web.select_local_account_path(str(source))
-    assert result['byte_stream'] is True
-    assert result['source_state'] == 'ready'
+    analyse.assert_called_once_with(os.path.realpath(source), wait=False)
+    assert result['preparing'] is True
+    assert result['source_state'] == 'preparing'
     assert result['valid_total'] == 0
     assert os.path.realpath(source) == state['accounts']
 

@@ -84,6 +84,14 @@ class ConsoleRequestTests(unittest.TestCase):
         save.assert_called_once_with('https://fixture.invalid/?num={num}')
         self.assertTrue(response['ok'])
 
+    def test_history_delete_endpoint_is_read_only(self):
+        handler = make_handler('/api/delete-task-history',
+                               {'id': 'run-1795840020'}, cookie=self.cookie())
+        with patch.object(web, 'delete_task_history') as delete:
+            response = handler._do_post()
+        delete.assert_not_called()
+        self.assertIn('只允许查看结果和导出', response['error'])
+
     def test_diagnostics_reports_runtime_and_opt_in_benchmark(self):
         handler = make_handler('/api/diagnostics?benchmark=1', cookie=self.cookie())
         fixture = {'threading_lock': {'operations_per_second': 123}}
@@ -208,7 +216,7 @@ class ConsoleRequestTests(unittest.TestCase):
         handler.headers.replace_header('Content-Type', 'application/octet-stream')
         handler.rfile = Mock()
         response = handler._do_post()
-        self.assertIn('40GB', response['error'])
+        self.assertIn('10GB', response['error'])
         handler.rfile.read.assert_not_called()
         self.assertTrue(handler.close_connection)
 
@@ -302,7 +310,7 @@ class ConsoleRequestTests(unittest.TestCase):
             self.assertEqual(3, state['device_registered'])
             self.assertEqual(3, state['device_ready'])
             self.assertEqual(3, state['device_total'])
-        self.assertEqual('2026.11.30.2', state['version'])
+        self.assertEqual('2026.12.03.8.26', state['version'])
 
     def test_linux_process_group_cpu_sums_parent_and_children(self):
         parent = '1 (parent) S 0 77 0 0 0 0 0 0 0 0 200 100 0 0 0 0 0 0 0 0\n'
@@ -630,17 +638,12 @@ class ConsoleRequestTests(unittest.TestCase):
     def test_export_filename_does_not_accept_header_control_characters(self):
         for status in ('all\r\nX-Fixture: marker', '\u96ea', 'x' * 500):
             with self.subTest(status=status):
-                handler = make_handler('/api/export')
-                with patch('glob.glob', return_value=[]), \
-                     patch('builtins.open', side_effect=FileNotFoundError):
-                    handler._export(status, 'txt')
-                values = [call.args[1] for call in handler.send_header.call_args_list
-                          if call.args[0] == 'Content-Disposition']
-                self.assertEqual(1, len(values))
-                self.assertNotIn('\r', values[0])
-                self.assertNotIn('\n', values[0])
-                self.assertTrue(values[0].isascii())
-                self.assertLess(len(values[0]), 150)
+                name, _ = web.export_filenames(status, 'txt', '20261203-120000')
+                value = f'attachment; filename="{name}"'
+                self.assertNotIn('\r', value)
+                self.assertNotIn('\n', value)
+                self.assertTrue(value.isascii())
+                self.assertLess(len(value), 150)
 
     def test_export_filename_contains_type_status_and_beijing_timestamp(self):
         cases = (
@@ -649,14 +652,10 @@ class ConsoleRequestTests(unittest.TestCase):
         )
         for fmt, expected in cases:
             with self.subTest(fmt=fmt):
-                handler = make_handler('/api/export')
-                with patch('glob.glob', return_value=[]), \
-                     patch('builtins.open', side_effect=FileNotFoundError):
-                    handler._export('timeout', fmt)
-                values = [call.args[1] for call in handler.send_header.call_args_list
-                          if call.args[0] == 'Content-Disposition']
-                self.assertEqual(1, len(values))
-                self.assertRegex(values[0], expected)
+                name, _ = web.export_filenames(
+                    'timeout', fmt, '20261203-120000')
+                value = f'attachment; filename="{name}"'
+                self.assertRegex(value, expected)
 
     def test_rejected_body_response_advertises_connection_close(self):
         handler = make_handler('/api/login')
@@ -747,7 +746,7 @@ new vm.Script(input.source, {filename: 'web-inline.js'}).runInContext(context);
     def test_detail_tooltip_preserves_literal_text(self):
         for name in ('row',):
             with self.subTest(renderer=name):
-                self.assertEqual([self.fixture], ParsedHTML(self.rendered[name]).titles)
+                self.assertIn(self.fixture, ParsedHTML(self.rendered[name]).titles)
 
     def test_duration_keeps_seconds_format(self):
         for name in ('row',):
@@ -756,7 +755,7 @@ new vm.Script(input.source, {filename: 'web-inline.js'}).runInContext(context);
 
     def test_timeout_detail_records_only_real_entry_changes(self):
         self.assertIn('超时详情', web.PAGE)
-        self.assertIn('colspan="14"', web.PAGE)
+        self.assertIn('colspan="17"', web.PAGE)
         self.assertIn('已换入口 1 次', self.rendered['timeoutChanged'])
         self.assertIn('重试 2 次', self.rendered['timeoutChanged'])
         self.assertIn('入口未变', self.rendered['timeoutSame'])

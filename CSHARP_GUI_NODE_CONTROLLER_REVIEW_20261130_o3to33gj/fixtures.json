@@ -1,0 +1,37 @@
+[
+  {
+    "name": "R3_two_shards_14_bytes",
+    "size": 14,
+    "aligned": [
+      0,
+      7
+    ],
+    "safe": [
+      7,
+      14
+    ],
+    "ends": [
+      4,
+      14
+    ]
+  },
+  {
+    "name": "R3_long_line_30_bytes",
+    "size": 30,
+    "aligned": [
+      0,
+      30,
+      30
+    ],
+    "safe": [
+      30,
+      30,
+      30
+    ],
+    "ends": [
+      10,
+      20,
+      30
+    ]
+  }
+]

@@ -1,0 +1,95 @@
+{
+  "schema": 1,
+  "pool_kind": "reusable_profile_templates_not_registered_identities",
+  "selection": "uniform complete-template sample once per unregistered slot",
+  "versions": [
+    "10.13.6"
+  ],
+  "templates": [
+    {
+      "template_id": "high-sierra-10.13.6-MacBookPro11,1",
+      "profile_schema": "curated-v1",
+      "model": "MacBookPro11,1",
+      "os_name": "Mac OS X",
+      "os_version": "10.13.6",
+      "os_build": "17G65",
+      "darwin": "17.7.0",
+      "cfnetwork": "902.2",
+      "client_info": "<MacBookPro11,1> <Mac OS X;10.13.6;17G65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+      "user_agent": "akd/1.0 CFNetwork/902.2 Darwin/17.7.0"
+    },
+    {
+      "template_id": "high-sierra-10.13.6-MacBookPro12,1",
+      "profile_schema": "curated-v1",
+      "model": "MacBookPro12,1",
+      "os_name": "Mac OS X",
+      "os_version": "10.13.6",
+      "os_build": "17G65",
+      "darwin": "17.7.0",
+      "cfnetwork": "902.2",
+      "client_info": "<MacBookPro12,1> <Mac OS X;10.13.6;17G65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+      "user_agent": "akd/1.0 CFNetwork/902.2 Darwin/17.7.0"
+    },
+    {
+      "template_id": "high-sierra-10.13.6-MacBookAir6,2",
+      "profile_schema": "curated-v1",
+      "model": "MacBookAir6,2",
+      "os_name": "Mac OS X",
+      "os_version": "10.13.6",
+      "os_build": "17G65",
+      "darwin": "17.7.0",
+      "cfnetwork": "902.2",
+      "client_info": "<MacBookAir6,2> <Mac OS X;10.13.6;17G65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+      "user_agent": "akd/1.0 CFNetwork/902.2 Darwin/17.7.0"
+    },
+    {
+      "template_id": "high-sierra-10.13.6-MacBookAir7,2",
+      "profile_schema": "curated-v1",
+      "model": "MacBookAir7,2",
+      "os_name": "Mac OS X",
+      "os_version": "10.13.6",
+      "os_build": "17G65",
+      "darwin": "17.7.0",
+      "cfnetwork": "902.2",
+      "client_info": "<MacBookAir7,2> <Mac OS X;10.13.6;17G65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+      "user_agent": "akd/1.0 CFNetwork/902.2 Darwin/17.7.0"
+    }
+  ],
+  "sources": [
+    {
+      "topic": "Apple macOS14.5 source release",
+      "url": "https://raw.githubusercontent.com/apple-oss-distributions/distribution-macOS/macos-145/release.json"
+    },
+    {
+      "topic": "Apple macOS14.6 source release",
+      "url": "https://raw.githubusercontent.com/apple-oss-distributions/distribution-macOS/macos-146/release.json"
+    },
+    {
+      "topic": "macOS14.5 build/Darwin original environment report",
+      "url": "https://github.com/fmagent-project/FM-Agent/blob/main/README.md"
+    },
+    {
+      "topic": "macOS14.6.1 build/Darwin original environment report",
+      "url": "https://github.com/openai/codex/issues/23948"
+    },
+    {
+      "topic": "CFNetwork/Darwin family original telemetry examples",
+      "url": "https://github.com/criteo/varnishncsa-exporter/blob/main/README.md"
+    },
+    {
+      "topic": "CFNetwork23.6 family primary application signature examples",
+      "url": "https://github.com/PRX/prx-podagent/blob/main/db/agents.yml"
+    },
+    {
+      "topic": "Apple Sonoma supported model families",
+      "url": "https://support.apple.com/en-ie/105113"
+    }
+  ],
+  "provenance_limits": "Four-profile High Sierra pool requested for local 8777 testing; newly allocated slots only; existing pinned device profiles remain unchanged.",
+  "excluded_versions": [
+    {
+      "version": "14.4.1/14.5",
+      "reason": "removed from the local 8777 test pool in favor of four requested High Sierra MacBook profiles"
+    }
+  ]
+}

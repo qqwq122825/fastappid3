@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import simple
 from fastcheck.devices import DevicePool as PersistentDevicePool, count_registered_devices
 from fastcheck.protocols import gsa_status
 from fastcheck import status as status_module
@@ -155,6 +156,19 @@ def test_unknown_apple_reason_is_cached_after_first_classification():
     assert result_bucket(row) == "undetermined"
     second = status_module._cached_apple_reason_bucket.cache_info()
     assert second.hits == first.hits + 1
+
+
+def test_possible_environment_reason_retires_device_and_retries():
+    row = {
+        'status': 'error',
+        'http': 200,
+        'apple_message': (
+            'This action could not be completed due to possible environment.'
+        ),
+    }
+    assert result_bucket(row) == 'timeout'
+    assert retry_kind(row, result_bucket(row)) == (
+        simple.RETRY_DEVICE, 'device_environment')
 
 
 def test_gsa_and_web_retry_budgets_are_independent():

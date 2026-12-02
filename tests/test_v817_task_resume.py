@@ -157,11 +157,9 @@ class TaskResumeTests(unittest.TestCase):
         self.assertEqual([1, 2], [item['attempt'] for item in saved['attempts']])
 
     def test_page_exposes_resume_action(self):
-        self.assertIn('/api/resume-task', web.PAGE)
-        self.assertIn('继续运行', web.PAGE)
-        self.assertIn('data-resume-task=', web.PAGE)
+        self.assertNotIn('data-resume-task=', web.PAGE)
 
-    def test_every_new_txt_task_uses_resumable_byte_ledger(self):
+    def test_unprepared_txt_task_can_start_with_resumable_byte_ledger(self):
         self.assertTrue(web._use_byte_stream(self.accounts))
         binary = os.path.join(self.root, 'fixture.bin')
         with open(binary, 'wb') as handle:

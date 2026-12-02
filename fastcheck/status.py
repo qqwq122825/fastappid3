@@ -8,6 +8,7 @@ import unicodedata
 
 
 _APPLE_REASON_BUCKETS = (
+    ('this action could not be completed due to possible environment', 'timeout'),
     ('unable to sign you in to your apple account. try again later', 'timeout'),
     ('this request could not be completed because of a server error', 'timeout'),
     ('this action cannot be completed', 'timeout'),
@@ -59,6 +60,31 @@ def _cached_apple_reason_bucket(text):
     return None
 
 
+def verified_spd_bucket(result):
+    """Only authenticated, decrypted and resolved SPD can outrank prose."""
+    if result.get('web_status') not in (None, ''):
+        return None  # An executed Web review owns the final result.
+    if result.get('password_verified') is not True or result.get('gsa_spd_decided') is not True:
+        return None
+    facts, rule = result.get('spd_facts'), result.get('spd_rule')
+    if not isinstance(facts, dict) or facts.get('status') != 'ok':
+        return None
+    if not isinstance(rule, dict) or rule.get('resolved') is not True:
+        return None
+    verdict = rule.get('override_status')
+    return verdict if verdict in ('valid', 'need_2fa') else None
+
+
+def explicit_au_bucket(result):
+    """Only the confirmed iForgotAppleIdLocked enum directly maps to locked."""
+    if result.get('web_status') not in (None, ''):
+        return None
+    au = result.get('gsa_au')
+    if result.get('gsa_au_state') == 'present' and isinstance(au, str) and au.strip() == 'iForgotAppleIdLocked':
+        return 'locked'
+    return None
+
+
 def apple_reason_bucket(result):
     """Classify only explicit English account reasons returned by Apple."""
     values = (result.get('apple_message'), result.get('reason'), result.get('detail'))
@@ -73,12 +99,20 @@ def apple_reason_bucket(result):
 
 def account_information_incorrect(result):
     """This Apple reason is retryable until the caller exhausts its attempts."""
+    if verified_spd_bucket(result) is not None or explicit_au_bucket(result) is not None:
+        return False
     values = (result.get('apple_message'), result.get('reason'), result.get('detail'))
     return any(ACCOUNT_INFORMATION_INCORRECT in _normalized_apple_reason(value)
                for value in values if value)
 
 
 def result_bucket(result):
+    spd_bucket = verified_spd_bucket(result)
+    if spd_bucket is not None:
+        return spd_bucket
+    au_bucket = explicit_au_bucket(result)
+    if au_bucket is not None:
+        return au_bucket
     status = result.get('status')
     try:
         apple_ec = int(result.get('apple_ec'))

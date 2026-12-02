@@ -64,48 +64,52 @@ class UploadCountTests(unittest.TestCase):
         self.assertEqual(1,c.public()['oversized_lines'])
         self.assertEqual(1,c.public()['physical_lines'])
 
-    def test_committed_retries_and_resume_do_not_double_count(self):
+    def test_committed_retries_and_resume_track_bytes_without_counting(self):
         raw=b'a----b\r\nc----d\ne----f'
         with tempfile.TemporaryDirectory() as d:
             s=u.create_session(d,'a.txt',len(raw));id=s['id'];cut=7
             first=u.append_session(io.BytesIO(raw[:cut]),d,id,0,cut,chunk_size=1)
             retry=u.append_session(io.BytesIO(raw[:cut]),d,id,0,cut,chunk_size=1)
-            self.assertEqual(first['line_counts'],retry['line_counts'])
+            self.assertEqual(first['received'],retry['received'])
+            self.assertNotIn('line_counts',first)
+            self.assertNotIn('line_counts',retry)
             resumed=u.create_session(d,'a.txt',len(raw),resume_id=id)
-            self.assertEqual(first['line_counts'],resumed['line_counts'])
+            self.assertEqual(first['received'],resumed['received'])
+            self.assertNotIn('line_counts',resumed)
             last=u.append_session(io.BytesIO(raw[cut:]),d,id,cut,len(raw)-cut,chunk_size=1)
-            self.assertEqual(3,last['line_counts']['accounts'])
-            self.assertTrue(last['line_counts']['complete'])
+            self.assertEqual(len(raw),last['received'])
+            self.assertNotIn('line_counts',last)
             self.assertNotIn('line_counter',last)
 
-    def test_interrupted_part_does_not_commit_partial_counts(self):
+    def test_interrupted_part_does_not_commit_partial_bytes(self):
         raw=b'a----b\nc----d\n'
         with tempfile.TemporaryDirectory() as d:
             s=u.create_session(d,'a.txt',len(raw))
             with self.assertRaises(u.UploadError):u.append_session(io.BytesIO(raw[:8]),d,s['id'],0,len(raw),chunk_size=2)
             state=u.session_status(d,s['id'])
-            self.assertEqual(0,state['received']);self.assertEqual(0,state['line_counts']['accounts'])
+            self.assertEqual(0,state['received']);self.assertNotIn('line_counts',state)
             state=u.append_session(io.BytesIO(raw),d,s['id'],0,len(raw),chunk_size=2)
-            self.assertEqual(2,state['line_counts']['accounts'])
+            self.assertEqual(len(raw),state['received']);self.assertNotIn('line_counts',state)
 
-    def test_invalid_utf8_part_is_rolled_back(self):
+    def test_invalid_utf8_is_rejected_by_basic_finalize_validation(self):
         with tempfile.TemporaryDirectory() as d:
             s=u.create_session(d,'a.txt',2)
-            with self.assertRaisesRegex(u.UploadError,'UTF-8'):u.append_session(io.BytesIO(b'\xff\n'),d,s['id'],0,2)
-            self.assertEqual(0,u.session_status(d,s['id'])['received'])
-            self.assertEqual(0,Path(u._payload_path(d,s['id'])).stat().st_size)
+            state=u.append_session(io.BytesIO(b'\xff\n'),d,s['id'],0,2)
+            self.assertEqual(2,state['received'])
+            self.assertNotIn('line_counts',state)
+            u.claim_finalize(d,s['id'])
+            with self.assertRaisesRegex(u.UploadError,'UTF-8'):u.finalize_session(d,s['id'])
 
-    def test_finalize_no_rescan_and_original_bom_bytes_preserved(self):
+    def test_finalize_performs_only_validation_and_publishes_no_count_sidecar(self):
         raw='\ufeffa@example.test----密\r\nlast----b'.encode('utf-8')
         with tempfile.TemporaryDirectory() as d:
             s=u.create_session(d,'a.txt',len(raw))
             u.append_session(io.BytesIO(raw),d,s['id'],0,len(raw),chunk_size=2)
             u.claim_finalize(d,s['id'])
-            with patch.object(u,'_validate_text_file',side_effect=AssertionError('extra scan')),patch.object(u,'stream_text',side_effect=AssertionError('copy')):
-                path=u.finalize_session(d,s['id'])
-            self.assertEqual(raw,Path(path).read_bytes())
-            self.assertEqual(2,u.source_counts(path)['accounts'])
-            self.assertEqual(0,u.session_record(d,s['id'])['stage_reads']['verification'])
+            path=u.finalize_session(d,s['id'])
+            self.assertEqual('a@example.test----密\nlast----b',Path(path).read_text('utf-8'))
+            self.assertIsNone(u.source_counts(path))
+            self.assertEqual(len(raw),u.session_record(d,s['id'])['stage_reads']['verification'])
             self.assertFalse(u.source_counts(path+'.missing'))
 
     def test_modified_source_invalidates_cached_count(self):
@@ -116,7 +120,7 @@ class UploadCountTests(unittest.TestCase):
             path.write_bytes(b'new----text\n')
             self.assertIsNone(u.source_counts(path))
 
-    def test_zip_is_counted_during_extraction_not_as_compressed_lines(self):
+    def test_zip_is_validated_during_extraction_without_counting(self):
         data=io.BytesIO()
         with zipfile.ZipFile(data,'w',zipfile.ZIP_STORED) as z:z.writestr('a.txt',b'a----b\r\nc----d')
         raw=data.getvalue()
@@ -124,30 +128,32 @@ class UploadCountTests(unittest.TestCase):
             s=u.create_session(d,'a.zip',len(raw));s=u.append_session(io.BytesIO(raw),d,s['id'],0,len(raw))
             self.assertNotIn('line_counts',s)
             u.claim_finalize(d,s['id']);path=u.finalize_session(d,s['id'])
-            self.assertEqual(2,u.source_counts(path)['accounts'])
-            self.assertTrue(u.session_status(d,s['id'])['line_counts']['complete'])
+            self.assertIsNone(u.source_counts(path))
+            self.assertNotIn('line_counts',u.session_status(d,s['id']))
 
-    def test_old_resumed_sessions_count_during_existing_validation_pass(self):
+    def test_old_resumed_sessions_drop_obsolete_upload_count_state(self):
         raw=b'a----b\nc----d'
         with tempfile.TemporaryDirectory() as d:
             s=u.create_session(d,'a.txt',len(raw))
             u.append_session(io.BytesIO(raw[:7]),d,s['id'],0,7)
-            meta=u._read_metadata(d,s['id']);meta.pop('line_counter');meta.pop('line_counts');u._write_metadata(d,meta)
+            meta=u._read_metadata(d,s['id']);meta.pop('line_counter',None);meta.pop('line_counts',None);u._write_metadata(d,meta)
             u.append_session(io.BytesIO(raw[7:]),d,s['id'],7,len(raw)-7)
             u.claim_finalize(d,s['id']);path=u.finalize_session(d,s['id'])
-            self.assertEqual(2,u.source_counts(path)['accounts'])
+            self.assertIsNone(u.source_counts(path))
+            self.assertNotIn('line_counts',u.session_status(d,s['id']))
 
-    def test_web_reuses_count_sidecar_without_preparation(self):
+    def test_web_ignores_old_count_sidecar_for_streaming(self):
         import web
         with tempfile.TemporaryDirectory() as d:
             path=Path(d)/'a.txt';path.write_bytes(b'a----b\n')
             c=u.UploadLineCounter();c.feed(path.read_bytes(),final=True);u.store_source_counts(path,c.public())
             with patch.object(web,'analyse_accounts',side_effect=AssertionError('rescan')):
                 info=web._byte_stream_info(str(path))
-            self.assertEqual(1,info['upload_counts']['accounts'])
+            self.assertEqual(0,info['total'])
+            self.assertEqual(0,info['valid_total'])
+            self.assertNotIn('upload_counts',info)
             self.assertIn('id="uploadCounts"',web.PAGE)
             self.assertIn('white-space:pre-line',web.PAGE)
-            self.assertIn('renderUploadCounts(sent.line_counts',web.PAGE)
 
 
 if __name__=='__main__':unittest.main()

@@ -31,8 +31,9 @@ for ut in (1,2,4):
  rule=resolve_spd_rule('repair',facts);assert rule['override_status']==('need_2fa' if ut==4 else 'valid')
  assert inspect_verified_spd(srp,{'M2':b'WRONG','spd':blob})['status']=='unverified_M2'
 import simple,web
-assert web.APP_VERSION=='2026.12.02.8.19'
-assert simple._OS=='Mac OS X;14.4.1;23E224'
+assert web.APP_VERSION=='2026.12.03.8.26'
+assert simple._OS=='Mac OS X;10.13.6;17G65'
+assert simple._UA=='akd/1.0 CFNetwork/902.2 Darwin/17.7.0'
 for au in ('secondaryAuth','repair'):
  assert not simple.needs_secondary_web_verification('valid',au,False,False,spd_decided=True)
  assert simple.needs_secondary_web_verification('valid',au,True,False,spd_decided=True)
@@ -45,4 +46,10 @@ assert classify(-100,'Your password was entered incorrectly')[0]=='wrong_passwor
 assert not (root/'diagnostic').exists()
 print('DEPENDENCIES=PASS; AES_SPD=PASS; M2_GUARD=PASS; UT1_UT2=valid; UT4_2FA=need_2fa')
 print('UNCHECKED=no_web; CHECKED=secondaryAuth/repair_web; WEB_FINAL=PASS; FAILURE_REASONS=UNCHANGED')
+from fastcheck.device_profiles import PROFILE_TEMPLATE_POOL,validate_template
+catalog=PROFILE_TEMPLATE_POOL.describe()
+assert catalog['template_count']==4 and catalog['versions']==['10.13.6']
+for template in catalog['templates']:validate_template(template)
+assert catalog['registered_identity_pool_separate'] and catalog['templates_reusable']
+print('PROFILE_TEMPLATE_POOL=4; COMPONENT_MATCHES=PASS; REGISTERED_IDENTITY_POOL=SEPARATE')
 print('VERSION='+web.APP_VERSION+'; NETWORK_REQUESTS=0; SELF_TEST=PASS')

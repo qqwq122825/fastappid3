@@ -103,7 +103,7 @@ class Task3PreparationIntegrationTest(unittest.TestCase):
                          updates[-1]["stage_reads"]["preparation"])
         self.assertEqual("done", updates[-1]["phase"])
 
-    def test_start_passes_the_same_index_to_multiprocess_counter(self):
+    def test_start_reuses_index_and_passes_user_start_line_as_offset(self):
         path = self.make_source(20)
         prepared = self.service.prepare(path)
         data = self.root / "data"
@@ -119,12 +119,14 @@ class Task3PreparationIntegrationTest(unittest.TestCase):
              patch.object(web, "proxy_api", return_value="http://proxy/{num}"), \
              patch.object(web, "_write_task_history_record"), \
              patch.object(web.subprocess, "Popen", return_value=process) as launch:
-            result = web.start_job(str(path), 5, 0, processes=2)
+            result = web.start_job(str(path), 5, 0, processes=2, start_line=7)
         self.assertTrue(result["ok"])
         command = launch.call_args.args[0]
         launch.call_args.kwargs["stdout"].close()
         self.assertEqual(prepared.index_path,
                          command[command.index("--source-index") + 1])
+        self.assertEqual("6", command[command.index("--offset") + 1])
+        self.assertNotIn("--byte-stream", command)
 
 
 if __name__ == "__main__":

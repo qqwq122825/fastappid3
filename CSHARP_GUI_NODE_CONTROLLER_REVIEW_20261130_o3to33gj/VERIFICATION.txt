@@ -1,0 +1,528 @@
+Design-document transaction; checks validate documented contracts and arithmetic, NOT a C# runtime or distributed-system implementation.
+TARGET=/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md
+Original target remains byte-for-byte unchanged.
+Changed sites: 1.3/3/5.2/6.1-6.3/7.1/7.3/8.3/9.2-9.4/10/11/12/13/14; added section 15.
+Observed transitions: original specification rejects 10 contract/arithmetic checks -> revised specification passes -> rollback copy reproduces original failures.
+BASELINE_SHA256=35852fb4452642feaba51c7aab409d685e4f9283112d54d79ee575f4ec812b0c
+MODIFIED_SHA256=e8de4cfaf24e6227ceeec1de64c811a5cf06522ca8c82ac9d42fdb1de886a430
+RESTORED_SHA256=35852fb4452642feaba51c7aab409d685e4f9283112d54d79ee575f4ec812b0c
+SOURCE_UNCHANGED=true
+PATCH_RECONSTRUCTS_MODIFIED=true
+Validator and input are supplemental reproducibility fixtures; keyword checks do not prove protocol correctness.
+INPUT_PATH=/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json
+INPUT_LITERAL=[
+  {
+    "name": "R3_two_shards_14_bytes",
+    "size": 14,
+    "aligned": [
+      0,
+      7
+    ],
+    "safe": [
+      7,
+      14
+    ],
+    "ends": [
+      4,
+      14
+    ]
+  },
+  {
+    "name": "R3_long_line_30_bytes",
+    "size": 30,
+    "aligned": [
+      0,
+      30,
+      30
+    ],
+    "safe": [
+      30,
+      30,
+      30
+    ],
+    "ends": [
+      10,
+      20,
+      30
+    ]
+  }
+]
+
+ROLLBACK_USAGE='/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK.sh' /absolute/path/to/target-copy.md
+MODIFIED_FILE=/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md
+DIFF_FILE=/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/DIFF.patch
+VERIFICATION.txt=/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/VERIFICATION.txt
+ROLLBACK.sh=/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK.sh
+
+[BASELINE]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/BASELINE.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json'
+EXIT_STATUS=1
+STDOUT_BEGIN
+R3_two_shards_14_bytes: FAIL progress=1.27272727
+R3_long_line_30_bytes: FAIL progress=DIVISION_BY_ZERO
+R1_two_level_durability: FAIL
+R2_fencing: FAIL
+R4_service_separation: FAIL
+R5_bounded_export: FAIL
+R6_range_protocol: FAIL
+R7_numeric_budget: FAIL
+supervision_gates: FAIL
+markdown_fences_balanced: PASS
+sections_1_to_15: FAIL
+SUMMARY failures=10
+
+STDOUT_END
+STDERR_BEGIN
+
+STDERR_END
+
+[MODIFIED]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json'
+EXIT_STATUS=0
+STDOUT_BEGIN
+R3_two_shards_14_bytes: PASS progress=1.00000000
+R3_long_line_30_bytes: PASS progress=1.00000000
+R1_two_level_durability: PASS
+R2_fencing: PASS
+R4_service_separation: PASS
+R5_bounded_export: PASS
+R6_range_protocol: PASS
+R7_numeric_budget: PASS
+supervision_gates: PASS
+markdown_fences_balanced: PASS
+sections_1_to_15: PASS
+SUMMARY failures=0
+
+STDOUT_END
+STDERR_BEGIN
+
+STDERR_END
+
+[ROLLBACK_COMMAND]
+COMMAND='/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK.sh' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK_TEST.md'
+EXIT_STATUS=0
+STDOUT_BEGIN
+Restored pristine bytes
+
+STDOUT_END
+STDERR_BEGIN
+
+STDERR_END
+
+[ROLLBACK]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK_TEST.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json'
+EXIT_STATUS=1
+STDOUT_BEGIN
+R3_two_shards_14_bytes: FAIL progress=1.27272727
+R3_long_line_30_bytes: FAIL progress=DIVISION_BY_ZERO
+R1_two_level_durability: FAIL
+R2_fencing: FAIL
+R4_service_separation: FAIL
+R5_bounded_export: FAIL
+R6_range_protocol: FAIL
+R7_numeric_budget: FAIL
+supervision_gates: FAIL
+markdown_fences_balanced: PASS
+sections_1_to_15: FAIL
+SUMMARY failures=10
+
+STDOUT_END
+STDERR_BEGIN
+
+STDERR_END
+
+[PATCH_RECONSTRUCTION]
+COMMAND=patch -o '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/PATCH_RECONSTRUCTED.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/BASELINE.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/DIFF.patch'
+EXIT_STATUS=0
+STDOUT_BEGIN
+patching file '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/BASELINE.md'
+
+STDOUT_END
+STDERR_BEGIN
+
+STDERR_END
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md SHA256=35852fb4452642feaba51c7aab409d685e4f9283112d54d79ee575f4ec812b0c BYTES=21640
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/BASELINE.md SHA256=35852fb4452642feaba51c7aab409d685e4f9283112d54d79ee575f4ec812b0c BYTES=21640
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md SHA256=e8de4cfaf24e6227ceeec1de64c811a5cf06522ca8c82ac9d42fdb1de886a430 BYTES=46098
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/DIFF.patch SHA256=784688a905cfac5efa168b968138cff8768d57437d2bfc9973415e516ebd3f38 BYTES=42199
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK.sh SHA256=6a29658807ca1ecbdda9e802257781c5dfb41f2fa4bbe832cd9c69c033510c16 BYTES=467
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py SHA256=91079924390bc0c9ec8a4715e0621eff0fc256aa929fd35ca4d5efd5265930bb BYTES=1624
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json SHA256=a199b5f694fa09738f427f93b50e75c6b31029fe4117f900a9428a6b0196b65a BYTES=397
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK_TEST.md SHA256=35852fb4452642feaba51c7aab409d685e4f9283112d54d79ee575f4ec812b0c BYTES=21640
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/PATCH_RECONSTRUCTED.md SHA256=e8de4cfaf24e6227ceeec1de64c811a5cf06522ca8c82ac9d42fdb1de886a430 BYTES=46098
+
+[SUPPLEMENTAL_EDGE_CASES]
+COMMAND='/Users/xxx/Documents/并发3/.venv/bin/python' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/check_edge_cases.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md'
+EXIT_STATUS=0
+STDOUT_BEGIN
+PASS cases=306 seed=20261130
+PASS completed physical-byte coverage equals source size; no negative shard contributions or duplicate line starts
+PASS empty source uses explicit N == 0 branch in revised document
+SCOPE: Python reader/property fixtures and documented formula only; not C# runtime certification
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+
+=== FOLLOW-UP 2026-11-30: staged AI task specifications ===
+Same four-role artifact set reused. Added section 16 and AI_TASKS; original source unchanged.
+Observed: BASELINE 127.272727%/division by zero; MODIFIED both 100%; ROLLBACK reproduces BASELINE and original SHA256.
+No dotnet command was found on this Darwin host; Windows GUI/proxy/Google runtime acceptance NOT_RUN.
+Task-package verifier validates documents, dependency graph, JSON, archive CRC/content; not future implementation.
+
+[BASELINE]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/BASELINE.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json'
+EXIT_STATUS=1
+STDOUT_BEGIN
+R3_two_shards_14_bytes: FAIL progress=1.27272727
+R3_long_line_30_bytes: FAIL progress=DIVISION_BY_ZERO
+R1_two_level_durability: FAIL
+R2_fencing: FAIL
+R4_service_separation: FAIL
+R5_bounded_export: FAIL
+R6_range_protocol: FAIL
+R7_numeric_budget: FAIL
+supervision_gates: FAIL
+markdown_fences_balanced: PASS
+sections_1_to_15: FAIL
+SUMMARY failures=10
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[MODIFIED]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json'
+EXIT_STATUS=0
+STDOUT_BEGIN
+R3_two_shards_14_bytes: PASS progress=1.00000000
+R3_long_line_30_bytes: PASS progress=1.00000000
+R1_two_level_durability: PASS
+R2_fencing: PASS
+R4_service_separation: PASS
+R5_bounded_export: PASS
+R6_range_protocol: PASS
+R7_numeric_budget: PASS
+supervision_gates: PASS
+markdown_fences_balanced: PASS
+sections_1_to_15: PASS
+SUMMARY failures=0
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[ROLLBACK_COMMAND]
+COMMAND='/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK.sh' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK_TEST.md'
+EXIT_STATUS=0
+STDOUT_BEGIN
+Restored pristine bytes
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[ROLLBACK]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK_TEST.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json'
+EXIT_STATUS=1
+STDOUT_BEGIN
+R3_two_shards_14_bytes: FAIL progress=1.27272727
+R3_long_line_30_bytes: FAIL progress=DIVISION_BY_ZERO
+R1_two_level_durability: FAIL
+R2_fencing: FAIL
+R4_service_separation: FAIL
+R5_bounded_export: FAIL
+R6_range_protocol: FAIL
+R7_numeric_budget: FAIL
+supervision_gates: FAIL
+markdown_fences_balanced: PASS
+sections_1_to_15: FAIL
+SUMMARY failures=10
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[PATCH_RECONSTRUCTION]
+COMMAND=patch -o '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/PATCH_RECONSTRUCTED.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/BASELINE.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/DIFF.patch'
+EXIT_STATUS=0
+STDOUT_BEGIN
+patching file '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/BASELINE.md'
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[TASK_PACKAGE]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/AI_TASKS/verify_task_pack.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_AI_TASKS.zip'
+EXIT_STATUS=0
+STDOUT_BEGIN
+PASS tasks=16; dependency_graph=acyclic; task_states=NOT_STARTED
+PASS required_sections=complete; offline_cases=14; live_cases=3; json=parseable
+PASS archive_crc=valid; archived_files=22; contents_match=true
+SCOPE task specifications only; Windows/.NET/SOCKS/Google implementation NOT_RUN
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[SUPPLEMENTAL_EDGE_CASES]
+COMMAND='/Users/xxx/Documents/并发3/.venv/bin/python' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/check_edge_cases.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md'
+EXIT_STATUS=0
+STDOUT_BEGIN
+PASS cases=306 seed=20261130
+PASS completed physical-byte coverage equals source size; no negative shard contributions or duplicate line starts
+PASS empty source uses explicit N == 0 branch in revised document
+SCOPE: Python reader/property fixtures and documented formula only; not C# runtime certification
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md SHA256=a47a0f7debeef6c4b36907433bf3403ecec21bb3b317561a1970f1e446a476f2 BYTES=48179
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/DIFF.patch SHA256=0b6a21c63c40fa6fb91bf6e05832def3ddda498893a4308632e4d941d19c7455 BYTES=44292
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK.sh SHA256=6a29658807ca1ecbdda9e802257781c5dfb41f2fa4bbe832cd9c69c033510c16 BYTES=467
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/AI_TASKS/README.md SHA256=788e5a4726ce44f06fe051fd3057bbb2d9439d06995e73fa49dc22743e4378a3 BYTES=6365
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/AI_TASKS/tasks.json SHA256=c5171402d549be8081bbd4ea2cc082f5a7de0cdfe9f27d5929cb4484a76888f4 BYTES=22162
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_AI_TASKS.zip SHA256=632af03a527e0239201f186041d7f24a478b376d1e8c7cc17a64c87e0789fe6d BYTES=59873
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/REVISION_R1_BEFORE_TASKS.md SHA256=e8de4cfaf24e6227ceeec1de64c811a5cf06522ca8c82ac9d42fdb1de886a430 BYTES=46098
+
+[FINAL_TASK_DEPENDENCY_AUDIT]
+Corrected acceptance bootstrapping: T00 creates minimal T00 environment/contract runner; T01 extends it. No dependency on a nonexistent later-task script.
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/AI_TASKS/verify_task_pack.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_AI_TASKS.zip'
+EXIT_STATUS=0
+STDOUT_BEGIN
+PASS tasks=16; dependency_graph=acyclic; task_states=NOT_STARTED
+PASS required_sections=complete; offline_cases=14; live_cases=3; json=parseable
+PASS archive_crc=valid; archived_files=22; contents_match=true
+SCOPE task specifications only; Windows/.NET/SOCKS/Google implementation NOT_RUN
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+FINAL_FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/AI_TASKS/README.md SHA256=cd59754dafe77f09b3ca8d3f1f47446d6f240dbce3ccb5881c26e54f2b944236 BYTES=6400
+FINAL_FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/AI_TASKS/tasks.json SHA256=abb5fdd89ec11f5e59ccbb2935cbaf30ff3630f2587073e5df101188a5762e33 BYTES=22409
+FINAL_FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_AI_TASKS.zip SHA256=9238c96a8ed0b083d133800ca7bc481b71cac2d8b158a4136e71680733032cfb BYTES=60481
+
+
+=== 2026-11-30 FOLLOW-UP: ONLY TWO ACTIVE PHASES ===
+P1 architecture/WPF, single Host Google 10/20 concurrency; P2 business/full capabilities. 16-task dispatch version archived, not active. No .NET/Windows/Google execution performed.
+verify_plan.py gate assertion updated from superseded G0-G4 dispatch to requested P1/P2; old verifier preserved. Arithmetic fixtures and all R1-R7 contract checks retained.
+
+[BASELINE]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/BASELINE.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json'
+EXIT_STATUS=1
+STDOUT_BEGIN
+R3_two_shards_14_bytes: FAIL progress=1.27272727
+R3_long_line_30_bytes: FAIL progress=DIVISION_BY_ZERO
+R1_two_level_durability: FAIL
+R2_fencing: FAIL
+R4_service_separation: FAIL
+R5_bounded_export: FAIL
+R6_range_protocol: FAIL
+R7_numeric_budget: FAIL
+supervision_gates: FAIL
+markdown_fences_balanced: PASS
+sections_1_to_15: FAIL
+SUMMARY failures=10
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[MODIFIED]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json'
+EXIT_STATUS=0
+STDOUT_BEGIN
+R3_two_shards_14_bytes: PASS progress=1.00000000
+R3_long_line_30_bytes: PASS progress=1.00000000
+R1_two_level_durability: PASS
+R2_fencing: PASS
+R4_service_separation: PASS
+R5_bounded_export: PASS
+R6_range_protocol: PASS
+R7_numeric_budget: PASS
+supervision_gates: PASS
+markdown_fences_balanced: PASS
+sections_1_to_15: PASS
+SUMMARY failures=0
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[ROLLBACK_COMMAND]
+COMMAND='/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK.sh' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK_TEST.md'
+EXIT_STATUS=0
+STDOUT_BEGIN
+Restored pristine bytes
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[ROLLBACK]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK_TEST.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json'
+EXIT_STATUS=1
+STDOUT_BEGIN
+R3_two_shards_14_bytes: FAIL progress=1.27272727
+R3_long_line_30_bytes: FAIL progress=DIVISION_BY_ZERO
+R1_two_level_durability: FAIL
+R2_fencing: FAIL
+R4_service_separation: FAIL
+R5_bounded_export: FAIL
+R6_range_protocol: FAIL
+R7_numeric_budget: FAIL
+supervision_gates: FAIL
+markdown_fences_balanced: PASS
+sections_1_to_15: FAIL
+SUMMARY failures=10
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[PATCH_RECONSTRUCTION]
+COMMAND=patch -o '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/PATCH_RECONSTRUCTED.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/BASELINE.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/DIFF.patch'
+EXIT_STATUS=0
+STDOUT_BEGIN
+patching file '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/BASELINE.md'
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[TWO_PHASE_PACKAGE]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/AI_TASKS/verify_task_pack.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_AI_TASKS.zip'
+EXIT_STATUS=0
+STDOUT_BEGIN
+PASS active_phases=2; dependencies=P1->P2; all_states=NOT_STARTED
+PASS single_host=1; Google_concurrency=1,10,20; requests=31; automatic_retries=0; Apple_in_P1=false
+PASS old_16_task_version=archived; active_T00_T15_files=0; JSON=parseable
+PASS ZIP CRC/content/file_set; files=7
+SCOPE document/pack verification only; Google/.NET/Windows NOT_RUN
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[PHYSICAL_BOUNDARY_REGRESSION]
+COMMAND='/Users/xxx/Documents/并发3/.venv/bin/python' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/check_edge_cases.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md'
+EXIT_STATUS=0
+STDOUT_BEGIN
+PASS cases=306 seed=20261130
+PASS completed physical-byte coverage equals source size; no negative shard contributions or duplicate line starts
+PASS empty source uses explicit N == 0 branch in revised document
+SCOPE: Python reader/property fixtures and documented formula only; not C# runtime certification
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md SHA256=8a6a6d32ca1e928e34415e17da09bf51300008e87d876d9254d7e0a8e7776a7e BYTES=47267
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/DIFF.patch SHA256=e1f71309131c8883dfa15e00e571d27e491cca83d47a64b73e78e943a80c7e83 BYTES=43884
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK.sh SHA256=6a29658807ca1ecbdda9e802257781c5dfb41f2fa4bbe832cd9c69c033510c16 BYTES=467
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py SHA256=d0eeb86f6bb839f48721be021867818ad5edecfda4516b0e87ad95daf8679745 BYTES=1676
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/AI_TASKS/tasks.json SHA256=3d66a397153c4128a07e5888a2f881534abcf16d89b8f3fb53244b33d54f1344 BYTES=1394
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_AI_TASKS.zip SHA256=cd4b3812e11136c5173714505a523060053b27dd3eedff0db5f167d0c832014e BYTES=13071
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/REVISION_BEFORE_TWO_PHASES.md SHA256=a47a0f7debeef6c4b36907433bf3403ecec21bb3b317561a1970f1e446a476f2 BYTES=48179
+SOURCE_UNCHANGED=true; ROLLBACK_HASH_EQUALS_ORIGINAL=true; PATCH_RECONSTRUCTS_MODIFIED=true
+
+
+=== 2026-11-30 NEW PROJECT HANDOFF ===
+User target folder /Users/xxx/Documents/并发c# existed and was empty at inspection. New documentation files created; no existing files in that folder overwritten.
+Same four-role artifact set retained. New project documents supplement roles, original Python/plan unchanged. Mac development / Windows server EXE deployment clarified, WPF retained; no SDK installation, C# build, GUI or Google requests performed.
+
+[BASELINE]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/BASELINE.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json'
+EXIT_STATUS=1
+STDOUT_BEGIN
+R3_two_shards_14_bytes: FAIL progress=1.27272727
+R3_long_line_30_bytes: FAIL progress=DIVISION_BY_ZERO
+R1_two_level_durability: FAIL
+R2_fencing: FAIL
+R4_service_separation: FAIL
+R5_bounded_export: FAIL
+R6_range_protocol: FAIL
+R7_numeric_budget: FAIL
+supervision_gates: FAIL
+markdown_fences_balanced: PASS
+sections_1_to_15: FAIL
+SUMMARY failures=10
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[MODIFIED]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json'
+EXIT_STATUS=0
+STDOUT_BEGIN
+R3_two_shards_14_bytes: PASS progress=1.00000000
+R3_long_line_30_bytes: PASS progress=1.00000000
+R1_two_level_durability: PASS
+R2_fencing: PASS
+R4_service_separation: PASS
+R5_bounded_export: PASS
+R6_range_protocol: PASS
+R7_numeric_budget: PASS
+supervision_gates: PASS
+markdown_fences_balanced: PASS
+sections_1_to_15: PASS
+SUMMARY failures=0
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[ROLLBACK_COMMAND]
+COMMAND='/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK.sh' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK_TEST.md'
+EXIT_STATUS=0
+STDOUT_BEGIN
+Restored pristine bytes
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[ROLLBACK]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/verify_plan.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK_TEST.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/fixtures.json'
+EXIT_STATUS=1
+STDOUT_BEGIN
+R3_two_shards_14_bytes: FAIL progress=1.27272727
+R3_long_line_30_bytes: FAIL progress=DIVISION_BY_ZERO
+R1_two_level_durability: FAIL
+R2_fencing: FAIL
+R4_service_separation: FAIL
+R5_bounded_export: FAIL
+R6_range_protocol: FAIL
+R7_numeric_budget: FAIL
+supervision_gates: FAIL
+markdown_fences_balanced: PASS
+sections_1_to_15: FAIL
+SUMMARY failures=10
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[PATCH_RECONSTRUCTION]
+COMMAND=patch -o '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/PATCH_RECONSTRUCTED.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/BASELINE.md' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/DIFF.patch'
+EXIT_STATUS=0
+STDOUT_BEGIN
+patching file '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/BASELINE.md'
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[NEW_PROJECT_HANDOFF]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发c#/verify_handoff.py'
+EXIT_STATUS=0
+STDOUT_BEGIN
+PASS handoff_files=10; file hashes match
+PASS new_project_root; phases=P1,P2; Mac_development; win-x64_server_delivery; WPF_retained
+PASS no_local_Windows_does_not_block_development; server_acceptance_pending_explicit
+SCOPE documentation handoff only; C# implementation and server/Google runtime NOT_STARTED/NOT_RUN
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+
+[TASK_PACK]
+COMMAND=/opt/homebrew/opt/python@3.15/bin/python3.15 '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/AI_TASKS/verify_task_pack.py' '/Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_AI_TASKS.zip'
+EXIT_STATUS=0
+STDOUT_BEGIN
+PASS active_phases=2; dependencies=P1->P2; all_states=NOT_STARTED
+PASS single_host=1; Google_concurrency=1,10,20; requests=31; automatic_retries=0; Apple_in_P1=false
+PASS old_16_task_version=archived; active_T00_T15_files=0; JSON=parseable
+PASS ZIP CRC/content/file_set; files=7
+SCOPE document/pack verification only; Google/.NET/Windows NOT_RUN
+STDOUT_END
+STDERR_BEGIN
+STDERR_END
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_GUI_NODE_CONTROLLER_DEVELOPMENT_PLAN.md SHA256=0cfe35420d1dbb47d77ff1440ce48b1f107942bfdf35a44fb7f00d1f3a2a874e BYTES=50376
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/DIFF.patch SHA256=8617adc678add5266b97594e316036ada531ef625c80d94928c45a291551c0a8 BYTES=47062
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/ROLLBACK.sh SHA256=6a29658807ca1ecbdda9e802257781c5dfb41f2fa4bbe832cd9c69c033510c16 BYTES=467
+FILE /Users/xxx/Documents/并发c#/PROJECT_LOG.md SHA256=e695a64636dd05dcfd3bd6ae1625b93ecf6134c47c801dddc1c816809ae4300f BYTES=5136
+FILE /Users/xxx/Documents/并发c#/AI_START_PROMPT.txt SHA256=ab985ffc7bf6b0400d19c3f457d72ae412740d71a8f636b6e06cea2584b542a8 BYTES=1633
+FILE /Users/xxx/Documents/并发c#/HANDOFF_MANIFEST.json SHA256=a1db35126889801c775c34ace6bd90c2282fe686b3c9b6fb4089daf3dfe5928f BYTES=1138
+FILE /Users/xxx/Documents/并发3/CSHARP_GUI_NODE_CONTROLLER_REVIEW_20261130_o3to33gj/CSHARP_AI_TASKS.zip SHA256=233085c31ded52eb1a689975d59dac6c717c81738d3e4e107185ab7d5f95f031 BYTES=14622
+SOURCE_UNCHANGED=true; ROLLBACK_HASH_EQUALS_ORIGINAL=true; PATCH_RECONSTRUCTS_MODIFIED=true

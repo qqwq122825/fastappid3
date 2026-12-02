@@ -29,6 +29,7 @@ import urllib.request
 from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import count
+from functools import wraps
 
 from .srp_auth import GrandSlamSRPClient as SRPClient
 from .apple_trust import AppleTrustAdapter, gsa_context
@@ -552,6 +553,15 @@ def classify(ec, em: str) -> tuple[str, str]:
     return "error", f"ec={ec} {em}".strip()
 
 
+def classify_gsa_status(status):
+    """Use an observed GSA AU enum before legacy prose; do not infer from EC alone."""
+    status = status if isinstance(status, dict) else {}
+    au = status.get('au')
+    if isinstance(au, str) and au.strip() == 'iForgotAppleIdLocked':
+        return 'locked', 'au=iForgotAppleIdLocked'
+    return classify(status.get('ec'), status.get('em', '') or '')
+
+
 def _error_kind(detail: str) -> str:
     low = detail.lower()
     if any(t in low for t in ("http 407",)) or "代理认证" in detail:
@@ -677,7 +687,11 @@ def probe(email: str, proxy: str | None, timeout: float = 15.0,
         return _result("error", out.error, started, kind=out.kind, stage="probe")
     status = ((out.payload.get("Response") or {}).get("Status") or {})
     ec, em = status.get("ec"), status.get("em", "") or ""
-    verdict, detail = classify(ec, em)
+    verdict, detail = classify_gsa_status(status)
+    if verdict == "locked" and status.get("au") == "iForgotAppleIdLocked":
+        result = _result("locked", detail, started, stage="probe")
+        result.update(gsa_au="iForgotAppleIdLocked", gsa_au_state="present")
+        return result
     if verdict == "valid":            # init said ok -> the address is reachable
         return _result("alive", "", started, stage="probe")
     if verdict == "error":
@@ -732,6 +746,53 @@ def stage_cpu_summary():
                 for k, v in STAGE_CPU.items() if v}
 
 
+def _observe_au(response, stage):
+    """Bounded public protocol facts only: no account, token or SRP material."""
+    events = getattr(_TLS, 'au_events', None)
+    if not isinstance(events, list):
+        return
+    status = response.get('Status') if isinstance(response, dict) else None
+    status = status if isinstance(status, dict) else {}
+    raw = status.get('au')
+    if 'au' not in status:
+        state = 'missing'
+    elif raw is None:
+        state = 'null'
+    elif not isinstance(raw, str):
+        state = 'non_string'
+    elif not raw.strip():
+        state = 'blank'
+    else:
+        state = 'present'
+    value = raw[:128] if isinstance(raw, str) else None
+    events.append({'stage': stage, 'state': state, 'au': value,
+                   'ec': status.get('ec') if type(status.get('ec')) is int else None,
+                   'hsc': status.get('hsc') if type(status.get('hsc')) is int else None,
+                   'http': getattr(_TLS, 'current_http', None),
+                   'spd_present': isinstance(response, dict) and isinstance(response.get('spd'), bytes) and bool(response['spd'])})
+    del events[:-2]
+
+
+def _with_au_observations(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        previous = getattr(_TLS, 'au_events', None)
+        _TLS.au_events = []
+        try:
+            result = func(*args, **kwargs)
+            events = [dict(event) for event in _TLS.au_events]
+            result['gsa_au_events'] = events
+            stage = result.get('stage')
+            last = next((event for event in reversed(events) if event['stage'] == stage), None)
+            result['gsa_au_state'] = last['state'] if last else 'no_response'
+            result['gsa_au'] = last['au'] if last else None
+            return result
+        finally:
+            _TLS.au_events = previous
+    return wrapped
+
+
+@_with_au_observations
 def _once(email: str, password: str, proxy: str | None, timeout: float,
           cancel, started: float, diagnostics=None, *, identity=None) -> dict:
     ident = identity if identity is not None else _pick_anisette()
@@ -777,9 +838,10 @@ def _once(email: str, password: str, proxy: str | None, timeout: float,
         return _result("error", f"init {init.error}", started, kind=init.kind, stage="init")
 
     response = init.payload.get("Response") or {}
+    _observe_au(response, 'init')
     status = response.get("Status") or {}
-    if status.get("ec") != 0:
-        verdict, detail = classify(status.get("ec"), status.get("em", "") or "")
+    if status.get("ec") != 0 or (isinstance(status.get("au"), str) and status["au"].strip() == "iForgotAppleIdLocked"):
+        verdict, detail = classify_gsa_status(status)
         if verdict == "wrong_password":
             result = _result("error", f"init 未提交密码证明，无法判断密码（ec={status.get('ec')}）",
                              started, kind="protocol", stage="init")
@@ -822,19 +884,30 @@ def _once(email: str, password: str, proxy: str | None, timeout: float,
         return _result("error", f"complete {done.error}", started,
                        kind=done.kind, stage="complete")
     final_response = done.payload.get("Response") or {}
+    _observe_au(final_response, 'complete')
     status2 = final_response.get("Status") or {}
-    if status2.get("ec") in (-22025, -22420):
+    raw_auth_type = status2.get("au")
+    auth_type = raw_auth_type.strip() if isinstance(raw_auth_type, str) else ""
+    spd_facts = None
+    spd_rule = None
+    if os.environ.get("GSA_SPD_CLASSIFY", "1") == "1":
+        try:
+            from .spd_rules import inspect_verified_spd, resolve_spd_rule
+            spd_facts = inspect_verified_spd(srp, final_response)
+            spd_rule = resolve_spd_rule(auth_type, spd_facts)
+        except Exception as rule_error:
+            spd_facts = {"status": "inspection_error", "error_type": type(rule_error).__name__}
+    spd_override = (spd_rule or {}).get("override_status")
+    if spd_override is None and auth_type != "iForgotAppleIdLocked" and status2.get("ec") in (-22025, -22420):
         result = _result("error", f"认证未完成，无法确定密码错误（ec={status2.get('ec')}）",
                          started, kind="protocol", stage="complete")
         return _with_apple_message(result, status2, email, password, proxy, ident)
-    verdict, detail = classify(status2.get("ec"), status2.get("em", "") or "")
-    if verdict == "valid":
+    verdict, detail = classify_gsa_status(status2)
+    if verdict == "valid" or spd_override is not None:
         proof = final_response.get("M2")
         if not isinstance(proof, bytes) or not srp.verify_M2(proof):
             return _result("error", "缺少或无法验证 GSA 服务器证明，未确认密码", started,
                            kind="protocol", stage="complete")
-        raw_auth_type = status2.get("au")
-        auth_type = raw_auth_type.strip() if isinstance(raw_auth_type, str) else ""
         if auth_type:
             # GSA 只有在密码证明已通过后需要继续身份验证时才返回 au。
             # Apple 会按账号/地区返回不同名称（例如手机验证码挑战），
@@ -842,23 +915,16 @@ def _once(email: str, password: str, proxy: str | None, timeout: float,
             verdict, detail = "need_2fa", f"au={auth_type[:80]}"
         else:
             detail = ""
-        spd_facts = None
-        spd_rule = None
-        if os.environ.get("GSA_SPD_CLASSIFY", "1") == "1":
-            try:
-                from .spd_rules import inspect_verified_spd, resolve_spd_rule
-                spd_facts = inspect_verified_spd(srp, final_response)
-                spd_rule = resolve_spd_rule(auth_type, spd_facts)
-                if spd_rule.get("override_status") is not None:
-                    verdict = spd_rule["override_status"]
-                    detail = "au=" + (auth_type or "none") + "; " + spd_rule["reason"]
-            except Exception as rule_error:
-                spd_facts = {"status": "inspection_error", "error_type": type(rule_error).__name__}
+        if spd_override is not None:
+            verdict = spd_override
+            detail = "au=" + (auth_type or "none") + "; " + spd_rule["reason"]
         result = _result(verdict, detail, started, stage="complete")
         if spd_facts is not None:
             result.update(spd_facts=spd_facts, spd_rule=spd_rule,
                           gsa_spd_decided=bool(spd_rule and spd_rule.get("resolved")),
                           account_two_factor_status=(spd_rule or {}).get("account_two_factor_status", "unknown"))
+        if status2.get("ec") != 0:
+            _with_apple_message(result, status2, email, password, proxy, ident)
         spd = final_response.get("spd")
         spd_bytes = len(spd) if isinstance(spd, bytes) else None
         result.update(password_verified=True,

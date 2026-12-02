@@ -58,13 +58,13 @@ TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 TASK_RUNS_DIR = os.path.join(HERE, 'data', 'tasks')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-macos14-4-1-macosx')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.12.02.8.19'
+APP_VERSION = '2026.12.03.8.26'
 LOCAL_FILE_ACCESS = os.environ.get('GSA_LOCAL_FILE_ACCESS', '').strip().lower() in (
     '1', 'true', 'yes', 'on')
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
 MAX_JSON_BYTES = 64 * 1024 * 1024
 INLINE_PREPARATION_BYTES = 8 * 1024 * 1024
-BYTE_STREAM_THRESHOLD_BYTES = 64 * 1024 * 1024
+BYTE_STREAM_THRESHOLD_BYTES = MAX_UPLOAD_BYTES + 1
 
 
 NUM_RE = re.compile(r'([?&]num=)\d+')
@@ -451,15 +451,11 @@ def _persistent_account_path(path):
 
 
 def _use_byte_stream(path):
-    """Route every new TXT task through the durable resumable byte ledger."""
-    if not path or not os.path.isfile(path):
+    """Start immediately when a TXT sparse index is not published yet."""
+    if (not path or not os.path.isfile(path)
+            or os.path.splitext(str(path))[1].lower() != '.txt'):
         return False
-    if os.path.splitext(str(path))[1].lower() == '.txt':
-        return True
-    try:
-        return os.path.getsize(path) >= BYTE_STREAM_THRESHOLD_BYTES
-    except OSError:
-        return False
+    return _SOURCE_PREPARATION.lookup(path) is None
 
 
 def _byte_stream_info(path):
@@ -468,7 +464,7 @@ def _byte_stream_info(path):
         'path': os.path.realpath(path), 'name': os.path.basename(path),
         'size': int(stat.st_size), 'total': 0, 'valid_total': 0,
         'format_error': 0, 'source_state': 'ready', 'byte_stream': True,
-        'summary': '任务开始后约 1 万条有界窗口边读取边校验；总数随读取发现',
+        'summary': '后台正在解析精确总数；可立即开始流式验证',
     }
     return info
 
@@ -586,14 +582,13 @@ def select_account_file(file_id):
     STATE['pending_accounts'] = None
     STATE['take_pending'] = False
     _remember_accounts(path)
-    info = (_byte_stream_info(path) if _use_byte_stream(path) else
-            dict(analyse_accounts(path, wait=False)))
+    info = dict(analyse_accounts(path, wait=False))
     info.update(selected=True, file_id=_account_file_id(path))
     return info
 
 
 def select_local_account_path(path):
-    """本地 Windows 模式直接引用 txt，不上传、不复制、不预扫描。"""
+    """本地 Windows 模式直接引用 txt，不上传、不复制。"""
     if not LOCAL_FILE_ACCESS:
         return {'error': '只有 127.0.0.1 本地启动模式支持直接读取路径'}
     if is_running():
@@ -604,12 +599,16 @@ def select_local_account_path(path):
         return {'error': '请输入本机 .txt 账号文件的完整路径'}
     if not os.path.isfile(real):
         return {'error': f'本地文件不存在: {real}'}
+    if os.path.getsize(real) > MAX_UPLOAD_BYTES:
+        return {'error': f'本地文件过大（上限 {MAX_UPLOAD_GB}GB）'}
     STATE['accounts'] = real
     STATE['pending_accounts'] = None
     STATE['take_pending'] = False
     _remember_accounts(real)
-    info = _byte_stream_info(real)
-    info['summary'] = '本地字节分片直读；开始后边读取边校验'
+    info = dict(analyse_accounts(real, wait=False))
+    info['summary'] = ('已开始后台顺序解析；可立即点击开始验证'
+                       if info.get('preparing') else
+                       '已生成稀疏下标索引；原文件未复制')
     info.update(selected=True, file_id='__local__', local_path=True)
     return info
 
@@ -760,9 +759,15 @@ def analyse_accounts(path, progress=None, wait=True):
             return data
         _ensure_source_preparation(real)
         state = _SOURCE_PREPARATION.progress(real) or {}
+        partial_valid = int(state.get('valid_total') or 0)
+        partial_bad = int(state.get('format_errors') or 0)
         return {
-            'path': real, 'name': os.path.basename(real), 'total': 0,
-            'valid_total': 0, 'format_error': 0, 'size': os.path.getsize(real),
+            'path': real, 'name': os.path.basename(real),
+            'total': partial_valid + partial_bad,
+            'valid_total': partial_valid, 'format_error': partial_bad,
+            'physical_lines': int(state.get('physical_lines') or 0),
+            'empty_lines': int(state.get('empty_lines') or 0),
+            'size': os.path.getsize(real),
             'source_state': 'preparing', 'preparing': True,
             'processed': int(state.get('bytes_done') or 0),
             'process_total': int(state.get('bytes_total') or os.path.getsize(real)),
@@ -1792,6 +1797,11 @@ def task_history(page=1, limit=20, query=''):
         item['file_count'] = len(paths)
         item['bytes'] = sum(os.path.getsize(path) for path in paths)
         item['current'] = record.get('id') == current_id
+        # Historical records are immutable result snapshots.  Restarting is a
+        # new task: the operator reselects the source and supplies a start
+        # position, so no account path or resume capability is exposed here.
+        item['allowed_actions'] = ['view', 'export']
+        item['can_resume'] = False
         if item.get('status') == 'running' and not item['current']:
             can_resume, blocked = _task_can_resume(record)
             item['status'] = 'resumable' if can_resume else 'blocked_source_changed'
@@ -2258,17 +2268,13 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     byte_stream = _use_byte_stream(accounts)
     prepared = None
     if byte_stream:
+        # The browser normally starts this scan as soon as it opens. Direct
+        # API callers get the same background preparation without delaying
+        # the first verification run.
+        _ensure_source_preparation(accounts)
         account_total = 0
     else:
         account_info = analyse_accounts(accounts, wait=False)
-        if account_info.get('preparing'):
-            progress = _SOURCE_PREPARATION.progress(accounts) or {}
-            return {
-                'error': '账号文件正在准备索引，完成后再开始',
-                'preparing': True,
-                'processed': int(progress.get('bytes_done') or 0),
-                'process_total': int(progress.get('bytes_total') or os.path.getsize(accounts)),
-            }
         if account_info.get('error'):
             return account_info
         prepared = _SOURCE_PREPARATION.lookup(accounts)
@@ -2401,6 +2407,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
                '--accounts', accounts, '--processes', str(processes),
                '--threads', str(threads), '--result-prefix', run_out[:-6],
                '--source-index', prepared.index_path,
+               '--offset', str(start_line - 1),
                '--total-concurrency', str(actual_total_threads),
                '--success-registry', success_registry]
         cmd += ['--limit', str(limit)]
@@ -2428,6 +2435,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         cmd = [PYTHON, os.path.join(HERE, 'simple.py'),
                '--accounts', accounts, '--threads', str(threads),
                '--source-index', prepared.index_path,
+               '--offset', str(start_line - 1),
                '--live', LIVE, '--limit', str(limit),
                '--out', run_out,
                '--per-ip', str(per_ip), '--ip-ttl', str(ip_ttl),
@@ -2728,7 +2736,7 @@ _UPLOAD_WORKERS_LOCK = threading.Lock()
 
 
 def _finish_uploaded_path(path, progress=None):
-    """Select a completed upload; large TXT files become stream-ready at once."""
+    """Select a completed upload and build its exact reusable sparse index."""
     with _LOCK:
         if is_running():
             STATE['pending_accounts'] = path
@@ -2739,8 +2747,10 @@ def _finish_uploaded_path(path, progress=None):
             STATE['take_pending'] = False
         _remember_accounts(path)
         _ACCOUNT_CACHE.clear()
-    info = (_byte_stream_info(path) if _use_byte_stream(path) else
-            dict(analyse_accounts(path, progress=progress)))
+    info = dict(analyse_accounts(path, progress=progress, wait=False))
+    counts = source_counts(path)
+    if counts:
+        info['upload_counts'] = counts
     info['uploaded'] = True
     return info
 
@@ -2759,16 +2769,16 @@ def _process_upload_session(upload_id):
         stream_ready = _use_byte_stream(path)
         update_session(UPLOAD_DIR, upload_id, phase='preparing', processed=0,
                        process_total=size,
-                       message=('正在发布字节分片任务源' if stream_ready
-                                else '正在准备账号索引'),
+                       message=('正在发布超大文件任务源' if stream_ready
+                                else '正在解析总数并生成稀疏下标索引'),
                        stage_reads=stage_reads)
 
         def progress(done, total):
             stage_reads['preparation'] = done
             update_session(UPLOAD_DIR, upload_id, phase='preparing',
                            processed=done, process_total=total,
-                           message=('正在发布字节分片任务源' if stream_ready
-                                    else '正在准备账号索引'),
+                           message=('正在发布超大文件任务源' if stream_ready
+                                    else '正在解析总数并生成稀疏下标索引'),
                            stage_reads=dict(stage_reads))
 
         result = _finish_uploaded_path(path, progress=progress)
@@ -2897,6 +2907,19 @@ class Handler(BaseHTTPRequestHandler):
                 int((q.get('page') or ['1'])[0] or 1),
                 int((q.get('limit') or ['20'])[0] or 20),
                 (q.get('query') or [''])[0]))
+        if self.path.split('?', 1)[0] == '/au':
+            if not self._authorized():
+                return self._json({'error': '请先在主页登录，再打开 AU 查看页', 'need_login': True})
+            from au_view import AU_PAGE
+            return self._send(AU_PAGE.encode('utf-8'), 'text/html; charset=utf-8')
+        if self.path.startswith('/api/au-results'):
+            from urllib.parse import urlparse, parse_qs
+            from au_view import public_au_page
+            q = parse_qs(urlparse(self.path).query)
+            result = self._results('all', min(100, max(1, int((q.get('limit') or ['100'])[0]))),
+                (q.get('query') or [''])[0], int((q.get('page') or ['1'])[0]),
+                (q.get('task_id') or [''])[0])
+            return self._json(public_au_page(result))
         if self.path.startswith('/api/results'):
             from urllib.parse import urlparse, parse_qs
             q = parse_qs(urlparse(self.path).query)
@@ -2945,13 +2968,15 @@ class Handler(BaseHTTPRequestHandler):
                 })
             if not _path_allowed(target):
                 return self._json({'error': '只允许读取当前任务文件或 uploads 目录下的文件'})
-            info = (_byte_stream_info(target) if _use_byte_stream(target)
-                    else analyse_accounts(target, wait=False))
+            info = analyse_accounts(target, wait=False)
             return self._json(info)
         if self.path.startswith('/api/account-files'):
             return self._json(account_file_history())
         if self.path.startswith('/api/local-file-capability'):
             return self._json({'enabled': self._local_file_request_allowed()})
+        if self.path.split('?', 1)[0] == '/api/device-profile-templates':
+            from fastcheck.device_profiles import PROFILE_TEMPLATE_POOL
+            return self._json(PROFILE_TEMPLATE_POOL.describe())
         if self.path.startswith('/api/state'):
             return self._json({'running': is_running(),
                                'accounts': STATE['accounts'],
@@ -3396,10 +3421,9 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK:
                 return self._json(delete_account_file(payload.get('id')))
         if self.path.startswith('/api/delete-task-history'):
-            with _LOCK:
-                if isinstance(payload.get('ids'), list):
-                    return self._json(delete_task_histories(payload.get('ids')))
-                return self._json(delete_task_history(payload.get('id')))
+            return self._json({
+                'error': '历史任务只允许查看结果和导出；'
+                         '如需继续，请重新拖入原文件并设置起始位置'})
         if self.path.startswith('/api/select-account-file'):
             return self._json(select_account_file(payload.get('id')))
         if self.path.startswith('/api/select-local-file'):
@@ -3588,7 +3612,7 @@ width:min(420px,100%)}
 display:flex;align-items:center;gap:12px}.task-history-selectbar label{display:flex;align-items:center;
 gap:7px;font-size:12px;font-weight:600}.task-history-selectbar .hint{margin-right:auto}
 .task-history-list{overflow:auto;min-height:180px;max-height:520px}
-.task-history-item{display:grid;grid-template-columns:20px minmax(0,1fr) auto;gap:12px;
+.task-history-item{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;
 align-items:center;padding:13px 16px;border-bottom:1px solid #f0f2f5}
 .task-history-item:hover{background:#fafbfc}.task-history-item:last-child{border-bottom:0}
 .task-history-main{min-width:0}.task-history-title{display:flex;align-items:center;gap:8px;
@@ -3607,8 +3631,8 @@ color:#4338ca;font-size:10px;white-space:nowrap}
 font-size:11.5px}.task-history-pager .btn{padding:5px 10px;font-size:11.5px}
 .result-context{display:none;align-items:center;gap:8px;color:#4338ca;font-size:11px}
 .result-context.show{display:flex}.result-context .btn{padding:4px 9px;font-size:11px}
-@media(max-width:640px){.task-history-item{grid-template-columns:20px minmax(0,1fr)}
-.task-history-actions{grid-column:2;justify-content:flex-end}.task-history-selectbar{flex-wrap:wrap}}
+@media(max-width:640px){.task-history-item{grid-template-columns:minmax(0,1fr)}
+.task-history-actions{grid-column:1;justify-content:flex-end}.task-history-selectbar{flex-wrap:wrap}}
 .timeout-detail-cell{display:flex;align-items:center;gap:8px;min-width:210px}
 .timeout-detail-cell .summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .timeout-detail-btn{flex:none;border:1px solid #bfdbfe;background:#eff6ff;color:#1d4ed8;
@@ -3777,7 +3801,7 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
             placeholder="D:\\data\\accounts.txt（直接读取，不上传）">
           <button class="btn ghost" id="useLocalFile" type="button">直接读取</button>
         </div>
-        <div class="drop" id="drop">点击或拖入 .txt / .zip（支持断点续传）</div>
+        <div class="drop" id="drop">点击或拖入 .txt / .zip（本地快速复制到安全缓存，远程支持断点续传）</div>
         <input type="file" id="file" accept=".txt,.zip" style="display:none">
         <div class="hint" id="accInfo"></div>
         <div class="upload-counts" id="uploadCounts" aria-live="polite"></div>
@@ -3843,14 +3867,20 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
         <button class="btn primary" id="start">开始</button>
         <button class="btn ghost" id="pause" disabled>暂停</button>
         <button class="btn danger" id="stop" disabled>停止</button>
-        <button class="btn ghost" id="refresh">刷新</button>
         <button class="btn ghost" id="diagnosticToggle">开始诊断</button>
       </div>
       <div class="hint" id="diagnosticHint" style="margin-top:8px">
         诊断默认关闭；看到速度变慢时点击，只从当时开始记录
       </div>
+      <details id="profileTemplatePanel" style="margin-top:14px;border:1px solid #dde3ee;border-radius:10px;padding:10px">
+        <summary style="cursor:pointer">画像模板池（型号 / 版本 / build / UA 成套）</summary>
+        <p class="hint">模板可重复抽取、不消耗。只有新设备注册前抽一次并固定；已注册设备池继续按现有租约复用，旧画像不改。</p>
+        <button class="btn ghost" id="loadProfileTemplates" type="button">查看画像模板池</button>
+        <div id="profileTemplateSummary" class="hint" style="margin-top:8px"></div>
+        <div class="scroll"><table class="tbl"><thead><tr><th>设备型号</th><th>系统</th><th>build</th><th>CFNetwork / Darwin</th><th>UA</th></tr></thead><tbody id="profileTemplateRows"></tbody></table></div>
+      </details>
       <div class="device-maintenance">
-        <span><span class="title">设备池维护</span><span class="desc">任务停止后可用</span></span>
+        <span><span class="title">已注册设备池维护</span><span class="desc" id="devicePoolCount" aria-live="polite">当前设备：读取中…</span></span>
         <button class="btn danger-outline" id="clearDevices">清空设备</button>
       </div>
       <div class="hint" id="hint" style="margin-top:10px"></div>
@@ -3907,7 +3937,7 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
           <span id="mEta">--</span>
         </div>
         <div class="pool-meta">
-          <span id="mDevices">设备池 已注册 -- / 使用中 -- / 注册中 --</span>
+          <span id="mDevices">已注册设备池 已就绪 -- / 使用中 -- / 注册中 --</span>
           <span id="mIpPool">IP池 库存 -- / 低水位 -- / 目标 --</span>
           <span id="mRegErr">注册换代理 --</span>
         </div>
@@ -3946,6 +3976,8 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
           <span id="exportProgress" class="export-progress" role="status" aria-live="polite">
             <span class="track"><i></i></span><span id="exportProgressText">准备导出</span>
           </span>
+          <button class="btn ghost" id="auView" type="button"
+            style="padding:5px 12px;font-size:12px">AU查看</button>
           <button class="btn ghost" id="taskHistory" type="button"
             style="padding:5px 12px;font-size:12px">历史任务</button>
           <span class="hint" id="tblHint">实时刷新</span>
@@ -3956,13 +3988,14 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
           <thead><tr>
             <th style="width:52px">#</th><th>账号</th>
             <th style="width:170px">密码</th><th style="width:110px">状态</th>
-            <th style="width:80px">耗时（秒）</th><th style="width:80px">CPU</th>
-            <th style="width:60px">设备</th><th style="width:82px">设备ID</th>
-            <th style="width:72px">使用</th><th style="width:70px">HTTP</th>
+            <th style="width:80px">耗时（秒）</th>
+            <th style="width:60px">设备</th><th style="width:155px">设备型号</th>
+            <th style="width:90px">系统版本</th><th style="width:82px">设备ID</th>
+            <th style="width:72px">使用</th><th style="width:90px">阶段</th><th style="width:220px">AU</th><th style="width:70px">HTTP</th>
             <th style="width:80px">业务码</th><th style="width:190px">Web复核</th>
             <th>原因（编号/诊断原文）</th><th style="width:260px">超时详情</th>
           </tr></thead>
-          <tbody id="rows"><tr><td colspan="14" style="text-align:center;color:#9ca3af;padding:24px">
+          <tbody id="rows"><tr><td colspan="17" style="text-align:center;color:#9ca3af;padding:24px">
             还没有结果</td></tr></tbody>
         </table>
       </div>
@@ -3998,7 +4031,7 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
        aria-labelledby="taskHistoryTitle">
     <div class="history-head">
       <div><b id="taskHistoryTitle">历史任务</b>
-        <div class="hint">任务摘要独立保存，结果按需分页读取</div></div>
+        <div class="hint">仅查看和导出；需继续时请重新拖入原文件并设置起始位置</div></div>
       <button class="btn ghost" id="closeTaskHistory" type="button">关闭</button>
     </div>
     <div class="history-toolbar">
@@ -4008,11 +4041,6 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
         <button class="btn ghost" id="taskHistorySearchBtn" type="button">查询</button>
       </div>
       <span class="hint" id="taskHistoryCount">--</span>
-    </div>
-    <div class="task-history-selectbar">
-      <label><input type="checkbox" id="selectAllTaskHistory"> 全选本页</label>
-      <span class="hint" id="taskHistorySelection">0 个已选</span>
-      <button class="btn danger" id="deleteSelectedTasks" type="button" disabled>删除已选</button>
     </div>
     <div class="task-history-list" id="taskHistoryList">
       <div class="history-empty">正在读取历史任务…</div>
@@ -4158,7 +4186,7 @@ $('saveApi').onclick = saveApiFn;
 loadApi();
 
 /* ---- 上传 ---- */
-const MAX_UPLOAD_BYTES = 40 * 1024 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024;
 const MAX_UPLOAD_GB = MAX_UPLOAD_BYTES / 1024 / 1024 / 1024;
 const UPLOAD_PART_BYTES = 64 * 1024 * 1024;
 const fileInput = $('file');
@@ -4366,8 +4394,11 @@ function uploadPart(uploadId, offset, blob, onProgress){
   });
 }
 
+let accountPreparationActive = false;
+let accountLoadRunning = false;
 function renderAccounts(a){
   if(!a || a.error){ $('accInfo').textContent = a ? a.error : ''; return; }
+  accountPreparationActive = Boolean(a.preparing);
   if(a.empty_selection){
     $('accName').textContent = '未选择';
     $('accInfo').textContent = '请上传账号文件，或从服务器历史文件中选择';
@@ -4376,10 +4407,10 @@ function renderAccounts(a){
   }
   $('accName').textContent = a.name || '';
   renderUploadCounts(a.upload_counts);
-  $('accInfo').textContent = a.byte_stream
-    ? '总数边读取边发现 · 约1万条有界窗口边读边验证 · '+
-      (Number(a.size||0)/1073741824).toFixed(2)+' GB'
-    : num(a.total)+' 条'+(a.format_error ? ' · 格式异常 '+a.format_error : '');
+  $('accInfo').textContent = a.preparing
+    ? `已解析 ${num(a.total)} 条 · ${Math.min(100,Math.floor(100*Number(a.processed||0)/Math.max(1,Number(a.process_total||0))))}% · 可立即开始验证`
+    : num(a.total)+' 条'+(a.format_error ? ' · 格式异常 '+a.format_error : '')+
+      (a.index_format_version ? ' · 已建立下标索引' : '');
 }
 
 let accountHistoryFiles = [];
@@ -4718,9 +4749,17 @@ async function clearDevices(){
 $('start').onclick = start;
 $('pause').onclick = pause;
 $('stop').onclick = stop;
-$('refresh').onclick = () => { shownAccounts=null; tick(); };
 $('diagnosticToggle').onclick = toggleDiagnostics;
 $('clearDevices').onclick = clearDevices;
+$('loadProfileTemplates').onclick = async () => {
+  try{
+    const data = await (await fetch('/api/device-profile-templates')).json();
+    if(data.error) throw Error(data.error);
+    $('profileTemplateSummary').textContent = `${data.template_count} 套模板；版本 ${data.versions.join(' / ')}。注册前抽一次，之后固定。`;
+    $('profileTemplateRows').innerHTML = data.templates.map(p=>`<tr><td class="mono">${esc(p.model)}</td><td>${esc(p.os_version)}</td><td>${esc(p.os_build)}</td><td class="mono">${esc(p.cfnetwork)} / ${esc(p.darwin)}</td><td class="mono" style="font-size:11px">${esc(p.user_agent)}</td></tr>`).join('');
+  }catch(e){ $('profileTemplateSummary').textContent = '读取失败：'+e.message; }
+};
+
 
 /* ---- 总并发按用户填写的核心数（进程数）均分 ---- */
 function syncConcurrency(){
@@ -4839,7 +4878,6 @@ $('resultNext').onclick = () => {
 /* ---- 历史任务：摘要分页，结果仍复用主表的服务端分页 ---- */
 let TASK_HISTORY_PAGE = 1;
 let TASK_HISTORY_DATA = null;
-const TASK_HISTORY_SELECTED = new Set();
 function updateResultContext(){
   const active = Boolean(RESULT_TASK_ID);
   $('resultTitle').textContent = active ? '历史结果' : '最近结果';
@@ -4869,9 +4907,6 @@ function taskHistoryRow(item){
   const busy = ['running','pausing','resuming','stopping'].includes(String(item.status||''));
   const startLine = Number((item.settings||{}).start_line || 1);
   return `<div class="task-history-item" data-task-id="${esc(item.id)}">
-    <input type="checkbox" data-select-task="${esc(item.id)}"
-      ${TASK_HISTORY_SELECTED.has(String(item.id))?'checked':''}
-      ${busy?'disabled title="运行中的任务不能删除"':''}>
     <div class="task-history-main">
       <div class="task-history-title">
         <span class="file">${esc(item.account_name||'历史任务')}</span>
@@ -4880,7 +4915,7 @@ function taskHistoryRow(item){
       </div>
       <div class="task-history-meta">
         <span>${esc(taskTime(item.started_at))}</span><span>${esc(item.id)}</span>
-        <span>${done} / ${total} 条</span><span>${esc(concurrency)}</span>
+        <span>已完成 ${done} / 总数 ${total}</span><span>${esc(concurrency)}</span>
         <span>${esc(elapsed)}</span><span>${esc(size)}</span>
         <span>起始行 ${num(startLine)}</span>
         <span>第 ${num(item.attempt_no||1)} 次运行</span>
@@ -4890,23 +4925,10 @@ function taskHistoryRow(item){
       </div>
     </div>
     <div class="task-history-actions">
-      ${item.resumable ? `<button class="btn primary" type="button" data-resume-task="${esc(item.id)}">继续运行</button>` : ''}
       <button class="btn ghost" type="button" data-open-task="${esc(item.id)}">查看结果</button>
-      <button class="btn danger-outline" type="button" data-delete-task="${esc(item.id)}"
-        ${busy?'disabled':''}>删除</button>
+      <button class="btn ghost" type="button" data-export-task="${esc(item.id)}">导出全部</button>
     </div>
   </div>`;
-}
-function updateTaskHistorySelection(){
-  const rows = (TASK_HISTORY_DATA && TASK_HISTORY_DATA.rows) || [];
-  const selectable = rows.filter(item => !['running','pausing','resuming','stopping'].includes(item.status));
-  const selectedOnPage = selectable.filter(item => TASK_HISTORY_SELECTED.has(String(item.id))).length;
-  const selectAll = $('selectAllTaskHistory');
-  selectAll.disabled = selectable.length === 0;
-  selectAll.checked = selectable.length > 0 && selectedOnPage === selectable.length;
-  selectAll.indeterminate = selectedOnPage > 0 && selectedOnPage < selectable.length;
-  $('taskHistorySelection').textContent = `${num(TASK_HISTORY_SELECTED.size)} 个已选`;
-  $('deleteSelectedTasks').disabled = TASK_HISTORY_SELECTED.size === 0;
 }
 function setTaskHistoryModal(open){
   $('taskHistoryModal').classList.toggle('show', open);
@@ -4928,7 +4950,6 @@ async function loadTaskHistory(page=TASK_HISTORY_PAGE){
     $('taskHistoryPage').textContent = `第 ${num(data.page||1)} / ${num(data.pages||1)} 页`;
     $('taskHistoryPrev').disabled = !data.has_prev;
     $('taskHistoryNext').disabled = !data.has_next;
-    updateTaskHistorySelection();
   }catch(error){
     $('taskHistoryList').innerHTML = `<div class="history-empty">读取失败：${esc(error.message||error)}</div>`;
   }
@@ -4945,9 +4966,25 @@ function openTaskResult(item){
   setTaskHistoryModal(false);
   loadHistory('all');
 }
+$('auView').onclick = () => {
+  const q = new URLSearchParams();
+  if(RESULT_TASK_ID) q.set('task_id', RESULT_TASK_ID);
+  if(RESULT_QUERY) q.set('query', RESULT_QUERY);
+  window.open('/au?'+q.toString(), '_blank', 'noopener');
+};
+async function exportTaskResult(item){
+  RESULT_TASK_ID = String(item.id||'');
+  RESULT_TASK_LABEL = `${item.account_name||'历史任务'} · ${taskTime(item.started_at)}`;
+  RESULT_QUERY = '';
+  RESULT_PAGE = 1;
+  HIST = null;
+  $('resultSearch').value = '';
+  $('filter').value = 'all';
+  updateResultContext();
+  setTaskHistoryModal(false);
+  await exportAs('txt');
+}
 $('taskHistory').onclick = () => {
-  TASK_HISTORY_SELECTED.clear();
-  updateTaskHistorySelection();
   setTaskHistoryModal(true);
   loadTaskHistory(1);
 };
@@ -4961,75 +4998,17 @@ $('taskHistorySearch').onkeydown = e => {
 };
 $('taskHistoryPrev').onclick = () => loadTaskHistory(TASK_HISTORY_PAGE-1);
 $('taskHistoryNext').onclick = () => loadTaskHistory(TASK_HISTORY_PAGE+1);
-$('selectAllTaskHistory').onchange = e => {
-  for(const item of (TASK_HISTORY_DATA && TASK_HISTORY_DATA.rows) || []){
-    if(['running','resuming','stopping'].includes(item.status)) continue;
-    if(e.target.checked) TASK_HISTORY_SELECTED.add(String(item.id));
-    else TASK_HISTORY_SELECTED.delete(String(item.id));
-  }
-  for(const box of document.querySelectorAll('[data-select-task]')){
-    if(!box.disabled) box.checked = e.target.checked;
-  }
-  updateTaskHistorySelection();
-};
-$('deleteSelectedTasks').onclick = async () => {
-  const ids = Array.from(TASK_HISTORY_SELECTED);
-  if(!ids.length) return;
-  if(!window.confirm(`确定删除选中的 ${ids.length} 个历史任务及其结果文件？此操作不能撤销。`)) return;
-  $('deleteSelectedTasks').disabled = true;
-  const result = await post('/api/delete-task-history', {ids});
-  for(const id of result.deleted || []) TASK_HISTORY_SELECTED.delete(String(id));
-  if(ids.includes(RESULT_TASK_ID) && (result.deleted || []).includes(RESULT_TASK_ID)){
-    RESULT_TASK_ID = ''; RESULT_TASK_LABEL = ''; HIST = null; RESULT_PAGE = 1;
-    updateResultContext(); loadHistory($('filter').value || 'all');
-  }
-  if(result.errors && result.errors.length){
-    window.alert(result.errors.map(item => `${item.id}：${item.error}`).join('\n'));
-  }
-  await loadTaskHistory(TASK_HISTORY_PAGE);
-};
-$('taskHistoryList').addEventListener('change', e => {
-  const box = e.target.closest && e.target.closest('[data-select-task]');
-  if(!box) return;
-  if(box.checked) TASK_HISTORY_SELECTED.add(String(box.dataset.selectTask));
-  else TASK_HISTORY_SELECTED.delete(String(box.dataset.selectTask));
-  updateTaskHistorySelection();
-});
 $('taskHistoryList').addEventListener('click', async e => {
   const openButton = e.target.closest && e.target.closest('[data-open-task]');
-  const deleteButton = e.target.closest && e.target.closest('[data-delete-task]');
-  const resumeButton = e.target.closest && e.target.closest('[data-resume-task]');
-  if(resumeButton){
-    const id = resumeButton.dataset.resumeTask;
-    if(!window.confirm('从上次安全停止位置继续这个任务？停止时未提交的任务会重新验证。')) return;
-    resumeButton.disabled = true;
-    resumeButton.textContent = '恢复中…';
-    const result = await post('/api/resume-task', {id});
-    if(result.error){ window.alert(result.error); resumeButton.disabled = false; resumeButton.textContent = '继续运行'; return; }
-    setTaskHistoryModal(false);
-    RESULT_TASK_ID = ''; RESULT_TASK_LABEL = ''; HIST = null;
-    resetResultsForNewTask(result.total);
-    $('hint').textContent = `已从断点继续：第 ${num(result.attempt_no||2)} 次运行`;
-    await tick();
-    return;
-  }
+  const exportButton = e.target.closest && e.target.closest('[data-export-task]');
   if(openButton){
     const item = (TASK_HISTORY_DATA.rows||[]).find(row=>row.id===openButton.dataset.openTask);
     if(item) openTaskResult(item);
     return;
   }
-  if(deleteButton){
-    const id = deleteButton.dataset.deleteTask;
-    if(!window.confirm('确定删除这个历史任务及其结果文件？此操作不能撤销。')) return;
-    deleteButton.disabled = true;
-    const result = await post('/api/delete-task-history', {id});
-    if(result.error){ window.alert(result.error); deleteButton.disabled = false; return; }
-    TASK_HISTORY_SELECTED.delete(String(id));
-    if(RESULT_TASK_ID === id){
-      RESULT_TASK_ID = ''; RESULT_TASK_LABEL = ''; HIST = null; RESULT_PAGE = 1;
-      updateResultContext(); loadHistory($('filter').value || 'all');
-    }
-    loadTaskHistory(TASK_HISTORY_PAGE);
+  if(exportButton){
+    const item = (TASK_HISTORY_DATA.rows||[]).find(row=>row.id===exportButton.dataset.exportTask);
+    if(item) await exportTaskResult(item);
   }
 });
 $('currentResults').onclick = () => {
@@ -5054,6 +5033,15 @@ function renderSkippedCount(v){
   el.textContent = `已跳过：${shortNum(count)} 次`;
   el.title = `同邮箱已有成功标记，跳过 ${num(count)} 次；按记录次数统计，不是去重账号数`;
   el.setAttribute?.('aria-label', `已跳过 ${num(count)} 次`);
+}
+function renderDevicePool(d){
+  if(d.need_login || !['device_total','device_registered','device_ready'].some(key => d[key] != null)) return;
+  const count = d.running ? (d.device_registered ?? d.device_ready)
+    : (d.device_total ?? d.device_registered ?? d.device_ready);
+  $('devicePoolCount').textContent = `${d.running ? '已注册设备' : '当前设备'}：${num(count)} 台 · ${d.running ? '运行中不可清空' : '任务停止后可清空'}`;
+  $('mDevices').textContent = d.running
+    ? `已注册设备池 已就绪 ${num(d.device_registered ?? d.device_ready)} / 使用中 ${num(d.device_in_use)} / 注册中 ${num(d.device_registering)}`
+    : `已注册设备池 总设备 ${num(d.device_total ?? d.device_registered ?? d.device_ready)} / 当前空闲`;
 }
 let LIVE_READ_FAILURES = 0;
 let LAST_LIVE_SUCCESS_AT = 0;
@@ -5087,6 +5075,8 @@ async function tick(){
     return;
   }
   finally{ clearTimeout(timeout); TICK_RUNNING = false; }
+  // 准备页没有 live.json 时仍先显示设备数，不能被提示分支提前截断。
+  renderDevicePool(d);
   if(d.error){
     if(d.need_login){ $('gate').style.display='flex'; $('pwd').focus(); return; }
     $('stateTag').innerHTML='<span class="dot" style="background:#9ca3af"></span>'+esc(d.error);
@@ -5151,9 +5141,6 @@ async function tick(){
     .reduce((sum,key)=>sum+Number(sc[key]||0),0);
   $('mStages').textContent = `线程阶段 校验 ${num(sc.apple_check)} · 公共头 ${num(sc.header_fetch)} · 代理 ${num(sc.proxy_acquire)} · 重试换IP ${num(sc.retry_ip)} · 退避 ${num(sc.retry_backoff)} · 设备 ${num(sc.device)} · 其他 ${num(stageOther)} · 完成 ${num(sc.done)}`;
   $('mStages').title = JSON.stringify({累计秒:stages.wall_seconds||{}, 当前最久毫秒:stages.current_oldest_ms||{}});
-  $('mDevices').textContent = d.running
-    ? `设备池 已注册 ${num(d.device_registered ?? d.device_ready)} / 使用中 ${num(d.device_in_use)} / 注册中 ${num(d.device_registering)}`
-    : `设备池 总设备 ${num(d.device_total ?? d.device_registered ?? d.device_ready)} / 当前空闲`;
   const pool = d.ip_pool || {};
   const startup = d.startup || {};
   const startupLabels = {
@@ -5253,6 +5240,30 @@ let RESULT_QUERY = '';
 let RESULT_TASK_ID = '';
 let RESULT_TASK_LABEL = '';
 
+function auLabel(state, value){
+  const labels = {missing:'（字段缺失）', blank:'（空白值）', null:'（null）',
+    non_string:'（非字符串）', no_response:'（无该阶段响应）'};
+  return state === 'present' ? String(value ?? '') : (labels[state] || '（旧记录未采集）');
+}
+function auHtml(r){
+  const text = auLabel(r.gsa_au_state, r.gsa_au);
+  const events = Array.isArray(r.gsa_au_events) ? r.gsa_au_events : [];
+  const trace = events.map(e=>`${e.stage}: ${auLabel(e.state,e.au)}; ec=${e.ec ?? '--'}; hsc=${e.hsc ?? '--'}`).join(' → ');
+  return `<span class="mono" title="${esc(trace || text)}">${esc(text)}</span>`;
+}
+
+function stageHtml(r){
+  const stages = {init:'init', http_init:'init', complete:'complete', http_complete:'complete', comp:'complete'};
+  const stage = stages[String(r.stage || '').toLowerCase()] || '--';
+  const raw = Number(r.attempts || 1);
+  const attempts = Number.isFinite(raw) ? Math.max(1, Math.floor(raw)) : 1;
+  const wraw = Number(r.web_attempts || 0);
+  const web = Number.isFinite(wraw) ? Math.max(0, Math.floor(wraw)) : 0;
+  const title = stage === '--' ? '此记录未保存 GSA 阶段，不推测历史数据'
+    : `GSA 最后一次：${stage}；共 ${attempts} 次，重试 ${attempts-1} 次；Web ${web} 次（不覆盖 GSA 阶段）`;
+  return `<span class="mono" title="${esc(title)}">${esc(stage)}</span>`;
+}
+
 function rowHtml(r, idx){
   const st = r.status || 'unknown';
   const att = (r.attempts && r.attempts > 1)
@@ -5272,11 +5283,14 @@ function rowHtml(r, idx){
     <td class="pass">${secret}</td>
     <td><span class="badge ${cls(st)}">${esc(statusLabel(st))}</span>${att}</td>
     <td class="mono">${seconds}</td>
-    <td class="mono">${esc(r.cpu ?? r.thread_cpu_ms ?? '--')}</td>
     <td class="mono">${esc(r.slot ?? '--')}</td>
+    <td class="mono">${esc(r.device_model || '--')}</td>
+    <td class="mono">${esc(r.device_os_version || '--')}</td>
     <td class="mono">${esc(r.device_id || '--')}</td>
     <td class="mono" style="${deviceOver?'color:var(--red);font-weight:700':''}">
       ${deviceOver?'⚠ ':''}${esc(deviceUseText)}</td>
+    <td>${stageHtml(r)}</td>
+    <td style="font-size:11px">${auHtml(r)}</td>
     <td class="mono">${esc(r.http ?? '--')}</td>
     <td class="mono">${esc(r.ec ?? '--')}</td>
     <td style="font-size:11px">${webReviewHtml(r)}</td>
@@ -5420,16 +5434,21 @@ function renderRows(){
   const base = useHist ? Math.max(0, Number(HIST.total||0) - (RESULT_PAGE-1)*100)
                        : ((LAST && LAST.done) || 0);
   $('rows').innerHTML = rec.length ? rec.map((r,i)=>rowHtml(r, base - i)).join('')
-    : `<tr><td colspan="14" style="text-align:center;color:#9ca3af;padding:24px">
+    : `<tr><td colspan="17" style="text-align:center;color:#9ca3af;padding:24px">
         ${useHist ? '这个分类下还没有记录' : '还没有结果'}</td></tr>`;
 }
 
 async function loadAccounts(path){
+  if(accountLoadRunning) return;
+  accountLoadRunning = true;
   const q = path ? ('&path='+encodeURIComponent(path)) : '';
-  const a = await (await fetch('/api/accounts?t='+Date.now()+q)).json();
-  renderAccounts(a);
+  try{
+    const a = await (await fetch('/api/accounts?t='+Date.now()+q)).json();
+    renderAccounts(a);
+  }finally{ accountLoadRunning = false; }
 }
 restoreTaskSettings(); loadAccounts(); loadAccountHistory(); loadLocalFileCapability();
+setInterval(()=>{ if(accountPreparationActive) loadAccounts(); }, 1000);
 loadDiagnosticState();
 tick(); setInterval(tick, 1000);
 setInterval(loadDiagnosticState, 1000);
