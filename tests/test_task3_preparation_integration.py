@@ -1,12 +1,27 @@
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 from gsanode.preparation import PreparationService
 import run_mp
 import web
+
+
+def wait_for_preparation(path):
+    """Wait for worker cleanup before removing its temporary source/index."""
+    deadline = time.monotonic() + 5
+    real = str(Path(path).resolve())
+    while True:
+        with web._SOURCE_PREP_WORKERS_LOCK:
+            active = real in web._SOURCE_PREP_WORKERS
+        if not active:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError('background preparation did not finish')
+        time.sleep(0.01)
 
 
 class Task3PreparationIntegrationTest(unittest.TestCase):
@@ -62,6 +77,7 @@ class Task3PreparationIntegrationTest(unittest.TestCase):
              patch.object(web, "is_running", return_value=False), \
              patch.object(web, "_remember_accounts"):
             uploaded = web._finish_uploaded_path(str(path))
+            wait_for_preparation(path)
             selected = web.analyse_accounts(str(path), wait=False)
         self.assertTrue(uploaded["uploaded"])
         self.assertEqual(20, selected["valid_total"])
@@ -103,7 +119,7 @@ class Task3PreparationIntegrationTest(unittest.TestCase):
                          updates[-1]["stage_reads"]["preparation"])
         self.assertEqual("done", updates[-1]["phase"])
 
-    def test_start_reuses_index_and_passes_user_start_line_as_offset(self):
+    def test_ready_index_nonfirst_start_uses_physical_byte_route(self):
         path = self.make_source(20)
         prepared = self.service.prepare(path)
         data = self.root / "data"
@@ -123,10 +139,11 @@ class Task3PreparationIntegrationTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         command = launch.call_args.args[0]
         launch.call_args.kwargs["stdout"].close()
-        self.assertEqual(prepared.index_path,
-                         command[command.index("--source-index") + 1])
-        self.assertEqual("6", command[command.index("--offset") + 1])
-        self.assertNotIn("--byte-stream", command)
+        self.assertEqual("7", command[command.index("--start-line") + 1])
+        self.assertIn("--byte-stream", command)
+        self.assertNotIn("--source-index", command)
+        self.assertNotIn("--offset", command)
+        self.assertEqual(20, self.service.lookup(path).total)
 
 
 if __name__ == "__main__":

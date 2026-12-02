@@ -40,9 +40,11 @@ DELAYED_RETRY_SECONDS = 3.0
 # The source is fully scanned and sparsely indexed before execution. Keep a
 # large bounded sequential-read window so a 2GB source can feed workers at
 # disk speed without duplicating the whole credential file in RAM.
-STREAM_READ_AHEAD_RECORDS = 262_144
-STREAM_MAX_QUEUED_RECORDS = 524_288
-STREAM_MAX_QUEUED_BYTES = 256 * 1024 * 1024
+# Per process, includes ready/retry/inflight until durable completion.
+# No rate limiter: producer reads at available speed until either budget fills.
+STREAM_READ_AHEAD_RECORDS = 10_000
+STREAM_MAX_QUEUED_RECORDS = 10_000
+STREAM_MAX_QUEUED_BYTES = 32 * 1024 * 1024
 SEGMENT_SAMPLE_CAP = 4096  # 每进程、每指标；长任务保持定长诊断内存
 DEBUG_FLAG = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), 'data', 'debug.enabled')

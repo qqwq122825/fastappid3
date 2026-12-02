@@ -27,6 +27,10 @@ class PreparationError(RuntimeError):
     pass
 
 
+class PreparationCancelled(PreparationError):
+    """Cooperative handoff to the streaming reader, not a parsing failure."""
+
+
 class SourceChangedError(PreparationError):
     pass
 
@@ -364,12 +368,11 @@ class PreparationService:
             try:
                 prepared = self._scan_and_publish(source, before, progress)
             except Exception as exc:
-                self._atomic_json(self._progress_path(source), {
-                    "state": "failed", "source_path": str(source),
-                    "bytes_done": 0, "bytes_total": int(before.st_size),
-                    "error_type": type(exc).__name__,
-                    "updated_at": time.time(),
-                })
+                last = self.progress(source) or {}
+                last.update(state="cancelled" if isinstance(exc, PreparationCancelled) else "failed",
+                            source_path=str(source), bytes_total=int(before.st_size),
+                            error_type=type(exc).__name__, updated_at=time.time())
+                self._atomic_json(self._progress_path(source), last)
                 raise
             self._atomic_json(self._progress_path(source), {
                 "state": "ready", "source_path": str(source),
@@ -408,7 +411,18 @@ class PreparationService:
                 last_progress_bytes = position
                 last_progress_at = now
             if progress:
-                progress(position, size)
+                try:
+                    progress(position, size)
+                except PreparationCancelled:
+                    # Preserve the current counters even inside a throttled interval.
+                    self._atomic_json(self._progress_path(source), {
+                        "state": "preparing", "source_path": str(source),
+                        "bytes_done": position, "bytes_total": size,
+                        "physical_lines": physical, "valid_total": valid,
+                        "format_errors": format_errors, "empty_lines": empty,
+                        "updated_at": time.time(),
+                    })
+                    raise
 
         with source.open("rb") as handle:
             for line in _iter_binary_lines(

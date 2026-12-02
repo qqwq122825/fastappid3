@@ -90,7 +90,7 @@ class ByteShardRuntime:
             raise ValueError('unsupported route')
         if self.route == 'full' and self.limit != 0:
             raise ValueError('full route has no limit')
-        if self.route == 'prefix' and (self.limit < 1 or shard.shard_id != 0 or shard.range_start != 0):
+        if self.route == 'prefix' and (self.limit < 1 or shard.shard_id != 0 or len(plan.shards) != 1):
             raise ValueError('prefix route needs one source-order shard and a positive limit')
         self.root.mkdir(parents=True, exist_ok=True)
         self.ledger_path = self.root / f'shard-{shard.shard_id}.sqlite3'

@@ -151,7 +151,10 @@ def line_start_offset(path: str | os.PathLike[str], line_number: int,
     target = max(1, int(line_number)) - 1
     if target == 0:
         return 0
-    separators = 0
+    # Scan only delimiters in C-backed regex matching, not decoded account rows.
+    # A trailing CR is retained so CRLF split across chunks counts as one line.
+    import re
+    delimiters = re.compile(br"\r\n|\r|\n")
     position = 0
     carry = b""
     with open(path, "rb") as handle:
@@ -161,27 +164,14 @@ def line_start_offset(path: str | os.PathLike[str], line_number: int,
             eof = not chunk
             data = carry + chunk
             base = position - len(carry)
-            index = 0
-            limit = len(data)
-            while index < limit:
-                value = data[index]
-                if value == 13:
-                    if index + 1 >= limit and not eof:
-                        break
-                    end = index + (2 if index + 1 < limit and data[index + 1] == 10 else 1)
-                    separators += 1
-                    if separators == target:
-                        return base + end
-                    index = end
-                    continue
-                if value == 10:
-                    separators += 1
-                    if separators == target:
-                        return base + index + 1
-                index += 1
+            stop = len(data) - (1 if not eof and data.endswith(b"\r") else 0)
+            for match in delimiters.finditer(data, 0, stop):
+                target -= 1
+                if target == 0:
+                    return base + match.end()
             if eof:
                 return os.path.getsize(path)
-            carry = data[index:] if index < limit else b""
+            carry = data[stop:]
             position += len(chunk)
 
 

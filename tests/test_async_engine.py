@@ -778,9 +778,11 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
                 'email': f'user{i}@example.invalid',
                 'status': 'wrong_password' if i < 2 else 'locked'}) + '\n'
                 for i in range(3)))
+            # An indexed task has a persisted exact total; live polling must
+            # not synchronously prepare the source to reconstruct that value.
             record = {'pid': 123, 'started_at': 1, 'threads': 2,
-                      'processes': 1, 'limit': 0, 'accounts': str(accounts),
-                      'run_out': str(result_file)}
+                      'processes': 1, 'limit': 0, 'total': 10,
+                      'accounts': str(accounts), 'run_out': str(result_file)}
             state = dict(web.STATE, accounts=str(accounts), total=0)
             with patch.object(web, 'LIVE', str(live_file)), \
                  patch.object(web, 'STATE', state), \
@@ -935,7 +937,7 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('startup.public_header_waiting', web.PAGE)
         self.assertIn('startup.threads_created', web.PAGE)
         self.assertIn('startup.business_inflight', web.PAGE)
-        self.assertIn('id="versionTag">v2026.12.03.8.27', web.PAGE)
+        self.assertIn('id="versionTag">v2026.12.03.8.30', web.PAGE)
         self.assertIn('function formatRemainingSeconds', web.PAGE)
         self.assertIn('const MAX_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024;', web.PAGE)
         self.assertIn('if(file.size > MAX_UPLOAD_BYTES)', web.PAGE)
@@ -1091,7 +1093,7 @@ class AsyncEngineTests(unittest.IsolatedAsyncioTestCase):
         import web
         self.assertIn('id="resultSearch"', web.PAGE)
         self.assertIn('id="resultSearchBtn"', web.PAGE)
-        self.assertIn('placeholder="搜索账号"', web.PAGE)
+        self.assertIn('placeholder="输入完整邮箱查询（最多100条）"', web.PAGE)
         self.assertIn('&query=${encodeURIComponent(query)}', web.PAGE)
         self.assertIn('submitResultSearch', web.PAGE)
         self.assertIn('loadHistory(want || \'all\', true)', web.PAGE)

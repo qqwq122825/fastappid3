@@ -277,19 +277,20 @@ def terminal_outcome(complete, jobs, termination_signal=None, child_stops=None):
         detail = '、'.join(
             f"P{item['process']}={item['exit_code']}" for item in abnormal)
         tails = []
+        primary_detail = ''
         by_process = {int(job.get('index') or 0) + 1: job for job in jobs}
         for item in abnormal:
             job = by_process.get(item['process']) or {}
             tail = read_log_tail(job.get('log') or '')
             if tail:
+                if not primary_detail:
+                    primary_detail = next((line.strip() for line in reversed(
+                        tail.splitlines()) if line.strip()), '')
                 tails.append(f"P{item['process']} 日志末尾:\n{tail}")
         error = '\n\n'.join(tails)[:4000]
-        suffix = ''
-        if error:
-            last_line = next((line.strip() for line in reversed(
-                error.splitlines()) if line.strip()), '')
-            if last_line:
-                suffix = f'；{last_line[:240]}'
+        # Select the error before truncating aggregate logs. Otherwise a
+        # partial line from a later process (e.g. its startup banner) wins.
+        suffix = f'；{primary_detail[:240]}' if primary_detail else ''
         return {'stop_reason': 'child_exit',
                 'stop_message': f'子进程异常退出：{detail}{suffix}',
                 'stop_error': error,
@@ -743,11 +744,11 @@ def main():
         total_concurrency = int(args.total_concurrency or
                                 (args.processes * args.threads))
         start_byte = line_start_offset(args.accounts, max(1, args.start_line))
-        plan = (prefix_plan(args.accounts, total_concurrency)
-                if args.limit else
-                plan_byte_shards(args.accounts, processes=args.processes,
-                                 total_concurrency=total_concurrency,
-                                 range_start=start_byte))
+        # A limited run is the prefix of the selected physical-line range,
+        # not a prefix starting at byte zero. One owner preserves exact limit.
+        plan = plan_byte_shards(
+            args.accounts, processes=1 if args.limit else args.processes,
+            total_concurrency=total_concurrency, range_start=start_byte)
         plan_path = (args.byte_plan or
                      (str(args.result_prefix or os.path.join(DATA, 'mp'))
                       + '.byte-plan.json'))
@@ -953,13 +954,15 @@ def main():
             payload['successful_cleanup'] = {
                 'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
     publish_live(payload, final=True)
-    print(f'\n完成 {payload["done"]}/{payload["total"]}  '
+    outcome_label = '完成' if complete else '暂停' if paused else '未完成'
+    print(f'\n{outcome_label} {payload["done"]}/{payload["total"]}  '
           f'{payload["elapsed"]}s  {payload["rate"]} 条/秒 = '
           f'{payload["per_hour"]/10000:.1f} 万/小时  CPU {payload["cpu_cores"]} 核 '
           f'{payload["cpu_per_account"]} ms/条')
     print(f'整进程 CPU {payload.get("proc_cpu_cores")} 核（各进程独立统计）')
     if payload.get('incomplete'):
         print(f'⚠ 未完成 {payload["incomplete"]} 条（不是完整批次）')
+    print('结束原因:', payload.get('stop_message') or payload.get('stop_reason') or '未知')
     print('状态:', payload['by_status'])
 
 

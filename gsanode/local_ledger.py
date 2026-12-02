@@ -372,7 +372,7 @@ class ByteResultLedger:
             raise ValueError('unsupported parser configuration')
         if (m['route'] == 'full' and m['limit'] != 0) or (m['route'] == 'prefix' and m['limit'] < 1):
             raise ValueError('route/limit mismatch')
-        if m['route'] == 'prefix' and (m['logical_shard_id'] != 0 or m['range_start'] != 0):
+        if m['route'] == 'prefix' and m['logical_shard_id'] != 0:
             raise ValueError('prefix must have one source-order logical owner')
 
     def _connect(self):

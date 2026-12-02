@@ -1,5 +1,6 @@
 import io
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -10,6 +11,20 @@ import web
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def wait_for_preparation(path):
+    """Wait for worker cleanup before removing its temporary source/index."""
+    deadline = time.monotonic() + 5
+    real = str(Path(path).resolve())
+    while True:
+        with web._SOURCE_PREP_WORKERS_LOCK:
+            active = real in web._SOURCE_PREP_WORKERS
+        if not active:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError('background preparation did not finish')
+        time.sleep(0.01)
 
 
 class IndexedSourcePreparationTests(unittest.TestCase):
@@ -46,6 +61,9 @@ class IndexedSourcePreparationTests(unittest.TestCase):
                     patch.object(web, 'STATE', dict(web.STATE, proc=None)), \
                     patch.object(web, 'is_running', return_value=False):
                 result = web._finish_uploaded_path(path)
+                self.assertTrue(result['uploaded'])
+                wait_for_preparation(path)
+                result = web.analyse_accounts(path, wait=False)
             self.assertEqual(3, result['total'])
             self.assertEqual(2, result['valid_total'])
             self.assertEqual(1, result['format_error'])
@@ -83,10 +101,10 @@ class IndexedSourcePreparationTests(unittest.TestCase):
         self.assertIn("$('accInfo').textContent = '';", web.PAGE)
         self.assertNotIn("const label = counts.complete ? '账号总数' : '已解析账号'", web.PAGE)
 
-    def test_large_bounded_prefetch_replaces_ten_thousand_window(self):
-        self.assertEqual(262_144, simple.STREAM_READ_AHEAD_RECORDS)
-        self.assertEqual(524_288, simple.STREAM_MAX_QUEUED_RECORDS)
-        self.assertEqual(256 * 1024 * 1024, simple.STREAM_MAX_QUEUED_BYTES)
+    def test_ten_thousand_prefetch_has_record_and_byte_budgets(self):
+        self.assertEqual(10_000, simple.STREAM_READ_AHEAD_RECORDS)
+        self.assertEqual(10_000, simple.STREAM_MAX_QUEUED_RECORDS)
+        self.assertEqual(32 * 1024 * 1024, simple.STREAM_MAX_QUEUED_BYTES)
         source = (ROOT / 'simple.py').read_text('utf-8')
         self.assertIn('ready_max=STREAM_READ_AHEAD_RECORDS', source)
         self.assertIn('max_records=STREAM_MAX_QUEUED_RECORDS', source)

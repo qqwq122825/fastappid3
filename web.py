@@ -58,7 +58,7 @@ TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 TASK_RUNS_DIR = os.path.join(HERE, 'data', 'tasks')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-macos14-4-1-macosx')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.12.03.8.27'
+APP_VERSION = '2026.12.03.8.30'
 LOCAL_FILE_ACCESS = os.environ.get('GSA_LOCAL_FILE_ACCESS', '').strip().lower() in (
     '1', 'true', 'yes', 'on')
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
@@ -717,8 +717,7 @@ def _analysis_from_prepared(prepared):
     }
 
 
-class _PreparationCancelled(RuntimeError):
-    pass
+from gsanode.preparation import PreparationCancelled as _PreparationCancelled
 
 
 def _source_preparation_worker(path, cancel_event):
@@ -728,7 +727,7 @@ def _source_preparation_worker(path, cancel_event):
 
     try:
         _SOURCE_PREPARATION.prepare(path, progress=progress)
-    except Exception:  # durable progress already records the failure type
+    except Exception:  # durable progress records cancellation separately from failure
         pass
     finally:
         with _SOURCE_PREP_WORKERS_LOCK:
@@ -773,8 +772,9 @@ def analyse_accounts(path, progress=None, wait=True):
     real = os.path.realpath(path)
     try:
         prepared = _SOURCE_PREPARATION.lookup(real)
-        if (prepared is None and
-                (wait or os.path.getsize(real) <= INLINE_PREPARATION_BYTES)):
+        # Nonblocking callers must never inherit a size-dependent full scan.
+        # Uploaded files are usable while the background index is still building.
+        if prepared is None and wait:
             prepared = _SOURCE_PREPARATION.prepare(real, progress=progress)
         if prepared is not None:
             cache_key = prepared.index_path
@@ -798,7 +798,8 @@ def analyse_accounts(path, progress=None, wait=True):
             'physical_lines': int(state.get('physical_lines') or 0),
             'empty_lines': int(state.get('empty_lines') or 0),
             'size': os.path.getsize(real),
-            'source_state': 'preparing', 'preparing': True,
+            'source_state': 'streaming' if running_byte_stream else 'preparing',
+            'preparing': not running_byte_stream,
             'processed': int(state.get('bytes_done') or 0),
             'process_total': int(state.get('bytes_total') or os.path.getsize(real)),
             'preparation_previous_state': state.get('state') or 'queued',
@@ -1133,6 +1134,10 @@ _OTHER_RESULT_STATUSES = frozenset(OTHER_RESULT_STATUSES)
 _RESULT_QUERY_CACHE = collections.OrderedDict()
 _RESULT_QUERY_LOCK = threading.Lock()
 _RESULT_QUERY_CACHE_LIMIT = 4
+_RESULT_PREVIEW_ROWS = 100
+_RESULT_PREVIEW_TIMEOUT = 2.0
+_RESULT_PREVIEW_VM_STEPS = 200_000
+_RESULT_PREVIEW_SLOTS = threading.BoundedSemaphore(4)
 
 
 def _ledger_path(result_path):
@@ -1164,7 +1169,87 @@ def _status_sql(want):
     return ' AND status=?', [want]
 
 
-def _dense_result_page_existing(path, want, query, limit, skip):
+def _ledger_revision(path):
+    """WAL appends can change visible results without touching the main file."""
+    parts = []
+    for name in (str(path), str(path) + '-wal'):
+        try:
+            item = os.stat(name)
+            parts.append(f'{item.st_dev}:{item.st_ino}:{item.st_mtime_ns}:'
+                         f'{item.st_ctime_ns}:{item.st_size}')
+        except FileNotFoundError:
+            parts.append('missing')
+    return ':'.join(parts)
+
+
+def _byte_summary_total(db, want):
+    """Use the writer's transactionally maintained counters, never a UI cache."""
+    import sqlite3
+    try:
+        meta = dict(db.execute(
+            "SELECT key,value FROM byte_meta WHERE key IN ('schema','state')"))
+        if meta.get('schema') != '3':
+            return None
+        state = json.loads(meta['state'])
+        total = state['durable_valid_terminal']
+        counts = state['status_counts']
+        if (type(total) is not int or total < 0 or not isinstance(counts, dict)
+                or len(counts) > 64
+                or any(type(value) is not int or value < 0 for value in counts.values())
+                or sum(counts.values()) != total):
+            return None
+        if want in ('', 'all'):
+            return total
+        if want == 'other':
+            return sum(counts.get(status, 0) for status in OTHER_RESULT_STATUSES)
+        return counts.get(want, 0)
+    except (sqlite3.DatabaseError, KeyError, TypeError, ValueError):
+        # Old/missing metadata must not silently become an empty result set.
+        return None
+
+
+def _byte_result_page_existing(path, want, query, limit, skip, known_total=None):
+    """Short read-only transaction; no table count for ordinary status polling."""
+    import sqlite3
+    from pathlib import Path
+    limit, skip = max(0, min(500, int(limit))), max(0, int(skip))
+    status_sql, params = _status_sql(want)
+    query = str(query or '').strip()
+    query_sql = ''
+    if query:
+        email_sql, email_params, _ = email_query_sql(query)
+        query_sql = ' AND ' + email_sql
+        params.extend(email_params)
+    where = " WHERE kind='valid'" + status_sql + query_sql
+    db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro',
+                         uri=True, timeout=1)
+    try:
+        db.execute('BEGIN')
+        total = known_total
+        if total is None and not query:
+            total = _byte_summary_total(db, want)
+        if total is None:
+            total = db.execute('SELECT COUNT(*) FROM byte_terminal' + where,
+                               params).fetchone()[0]
+        rows = (db.execute(
+            'SELECT line_start,status,email,payload FROM byte_terminal' + where +
+            ' ORDER BY line_start DESC LIMIT ? OFFSET ?',
+            (*params, limit, skip)).fetchall() if limit else [])
+        revision = 'byte:' + _ledger_revision(path)
+    finally:
+        db.close()
+    public = []
+    for offset, status, email, payload in rows:
+        value = json.loads(payload)
+        value.setdefault('line_start_offset', offset)
+        value.setdefault('status', status)
+        value.setdefault('email', email)
+        public.append(value)
+    return {'total': int(total), 'rows': public, 'skip': skip, 'limit': limit,
+            'revision': revision}
+
+
+def _dense_result_page_existing(path, want, query, limit, skip, known_total=None):
     """Read a dense ledger through a genuinely read-only SQLite connection."""
     import sqlite3
     from pathlib import Path
@@ -1178,9 +1263,12 @@ def _dense_result_page_existing(path, want, query, limit, skip):
     db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro',
                          uri=True, timeout=1)
     try:
-        total = db.execute(
-            'SELECT COUNT(*) FROM results WHERE 1=1' + status_sql + query_sql,
-            params).fetchone()[0]
+        db.execute('BEGIN')
+        total = known_total
+        if total is None:
+            total = db.execute(
+                'SELECT COUNT(*) FROM results WHERE 1=1' + status_sql + query_sql,
+                params).fetchone()[0]
         rows = db.execute(
             'SELECT row_id,status,email,payload FROM results WHERE 1=1' +
             status_sql + query_sql +
@@ -1196,23 +1284,15 @@ def _dense_result_page_existing(path, want, query, limit, skip):
         value.setdefault('status', status)
         value.setdefault('email', email)
         public.append(value)
-    stat_result = os.stat(path)
     return {'total': int(total), 'rows': public,
-            'revision': f'dense:{stat_result.st_mtime_ns}:{stat_result.st_size}'}
+            'revision': 'dense:' + _ledger_revision(path)}
 
 
-def _result_ledger_page(descriptor, want, query, limit, skip):
+def _result_ledger_page(descriptor, want, query, limit, skip, known_total=None):
     kind, path = descriptor
-    if kind == 'dense':
-        return _dense_result_page_existing(path, want, query, limit, skip)
-    from gsanode import ByteResultLedger
-    page = ByteResultLedger.page_existing(
-        path, status=want, query=query, limit=max(1, int(limit)), skip=skip,
-        with_password=True)
-    stat_result = os.stat(path)
-    page['revision'] = (
-        f'byte:{stat_result.st_mtime_ns}:{stat_result.st_size}')
-    return page
+    reader = (_dense_result_page_existing if kind == 'dense'
+              else _byte_result_page_existing)
+    return reader(path, want, query, limit, skip, known_total=known_total)
 
 
 def _ledger_result_page(paths, want, query, limit, page):
@@ -1220,7 +1300,7 @@ def _ledger_result_page(paths, want, query, limit, page):
     descriptors = [_resolve_result_ledger(path) for path in paths]
     if any(item is None for item in descriptors):
         raise RuntimeError('结果索引未就绪')
-    snapshots = [_result_ledger_page(item, want, query, 1, 0)
+    snapshots = [_result_ledger_page(item, want, query, 0, 0)
                  for item in descriptors]
     counts = [snapshot['total'] for snapshot in snapshots]
     total = sum(counts)
@@ -1235,7 +1315,7 @@ def _ledger_result_page(paths, want, query, limit, page):
         take = min(limit - len(rows), count - skip)
         if take > 0:
             rows.extend(_result_ledger_page(
-                descriptor, want, query, take, skip)['rows'])
+                descriptor, want, query, take, skip, known_total=count)['rows'])
         skip = 0
         if len(rows) >= limit:
             break
@@ -1247,12 +1327,124 @@ def _ledger_result_page(paths, want, query, limit, page):
     }
 
 
-def _result_progress(path):
+def _read_result_preview(descriptor, want, query, take, budget):
+    """Read at most take rows; required indexes fail closed instead of scanning."""
+    import sqlite3
+    from pathlib import Path
+    kind, path = descriptor
+    byte = kind == 'byte'
+    table, key = ('byte_terminal', 'line_start') if byte else ('results', 'row_id')
+    base = f'SELECT {key},status,email,payload FROM {table}'
+    queries = []
+    if query:
+        # This is a schema contract, not an optional optimizer hint: an old
+        # database missing this index must be rebuilt offline, never scanned here.
+        index = 'byte_terminal_email' if byte else 'results_email_nocase'
+        where = "kind='valid' AND " if byte else ''
+        status_sql, params = _status_sql(want)
+        sql = (base + f' INDEXED BY {index} WHERE ' + where +
+               'email=? COLLATE NOCASE' + status_sql +
+               f' ORDER BY {key} DESC LIMIT ?')
+        queries.append((sql, [query, *params, take]))
+    elif want in ('', 'all'):
+        if byte:
+            # The existing partial index contains only JSONL-producing rows.
+            # Invalid/empty physical lines cannot force an unbounded tail scan.
+            sql = (base + ' INDEXED BY byte_terminal_location '
+                   'WHERE json_start IS NOT NULL ORDER BY json_start DESC LIMIT ?')
+        else:
+            sql = base + ' ORDER BY row_id DESC LIMIT ?'
+        queries.append((sql, [take]))
+    else:
+        # Separate indexed top-K queries avoid sorting all members of an IN group.
+        statuses = OTHER_RESULT_STATUSES if want == 'other' else (want,)
+        index = 'byte_terminal_status' if byte else 'results_status_row'
+        where = "kind='valid' AND " if byte else ''
+        for status in statuses:
+            queries.append((base + f' INDEXED BY {index} WHERE ' + where +
+                            f'status=? ORDER BY {key} DESC LIMIT ?', [status, take]))
+    remaining = budget['deadline'] - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('结果查询已达到时间上限，请缩小查询范围')
+    db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro',
+                         uri=True, timeout=min(0.25, remaining))
+    def progress():
+        budget['steps'] -= 1000
+        return int(budget['steps'] <= 0 or time.monotonic() >= budget['deadline'])
+    try:
+        db.set_progress_handler(progress, 1000)
+        db.execute('BEGIN')
+        rows = []
+        for sql, params in queries:
+            rows.extend(db.execute(sql, params).fetchall())
+        if len(queries) > 1:
+            rows.sort(key=lambda row: row[0], reverse=True)
+        rows = rows[:take]
+        revision = kind + ':' + _ledger_revision(path)
+    finally:
+        db.close()
+    public = []
+    for row_id, status, email, payload in rows:
+        value = json.loads(payload)
+        value.setdefault('line_start_offset' if byte else 'source_row_id', row_id)
+        value.setdefault('status', status)
+        value.setdefault('email', email)
+        public.append(value)
+    return public, revision
+
+
+def _bounded_result_preview(paths, want, query, limit=100):
+    """Bound browser work independently of result count; never COUNT or OFFSET."""
+    import sqlite3
+    limit = max(1, min(_RESULT_PREVIEW_ROWS, int(limit)))
+    response = {'preview': True, 'total': None, 'shown': 0, 'rows': [],
+                'status': want, 'query': query, 'page': 1, 'pages': 1,
+                'has_prev': False, 'has_next': False, 'has_more': False,
+                'limit': limit, 'revision': 'empty', 'incremental': True}
+    if query and (len(query) > 254 or not email_query_sql(query)[2]):
+        return dict(response, error='请输入完整邮箱；大结果查询不支持模糊扫描',
+                    error_code='exact_email_required')
+    if not _RESULT_PREVIEW_SLOTS.acquire(blocking=False):
+        return dict(response, error='结果查询繁忙，请稍后重试', error_code='query_busy')
+    try:
+        budget = {'deadline': time.monotonic() + _RESULT_PREVIEW_TIMEOUT,
+                  'steps': _RESULT_PREVIEW_VM_STEPS}
+        rows, revisions = [], []
+        for path in paths:
+            descriptor = _resolve_result_ledger(path)
+            if descriptor is None:
+                return dict(response, error='结果索引未就绪；不会扫描原始结果文件',
+                            error_code='index_required')
+            values, revision = _read_result_preview(
+                descriptor, want, query, limit + 1 - len(rows), budget)
+            rows.extend(values)
+            revisions.append(revision)
+            if len(rows) > limit:
+                break
+        response.update(rows=rows[:limit], shown=min(limit, len(rows)),
+                        has_more=len(rows) > limit, revision='|'.join(revisions))
+        return response
+    except TimeoutError as exc:
+        return dict(response, error=str(exc), error_code='query_budget')
+    except sqlite3.DatabaseError as exc:
+        missing = 'no such' in str(exc).lower() or 'no query solution' in str(exc).lower()
+        message = ('结果查询索引缺失或尚未就绪，请离线检查索引' if missing else
+                   '结果查询暂不可用或超过资源上限，请缩小筛选范围后重试')
+        return dict(response, error=message,
+                    error_code='index_required' if missing else 'query_budget')
+    except RuntimeError as exc:
+        return dict(response, error=str(exc), error_code='index_conflict')
+    finally:
+        _RESULT_PREVIEW_SLOTS.release()
+
+
+def _result_progress(path, *, build_index=True):
     """增量统计 JSONL，并保留状态分布与最近结果。
 
     高并发工作线程可能让 live writer 长时间抢不到状态锁；结果文件
     仍在持续追加。这里只读上次 offset 之后的字节，避免每次刷新都重扫
-    整个大文件。
+    整个大文件。实时面板只需要统计与最近 12 条；仅旧版 JSONL 的显式
+    分页/搜索才建立完整偏移索引，避免每条结果都增加常驻面板内存。
     """
     if not path:
         return {'done': 0, 'by_status': {}, 'recent': []}
@@ -1264,26 +1456,31 @@ def _result_progress(path):
     cache_key = os.path.realpath(path)
     with _RESULT_PROGRESS_LOCK:
         state = _RESULT_PROGRESS.get(cache_key)
-        if state is None or state['key'] != key or stat.st_size < state['offset']:
+        if (state is None or state['key'] != key or stat.st_size < state['offset']
+                or (build_index and not state.get('indexed', True))):
             state = {'key': key, 'offset': 0, 'done': 0, 'tail': b'',
+                     'indexed': bool(build_index),
                      'by_status': {}, 'recent': collections.deque(maxlen=12),
                      'offsets': array.array('Q'), 'offsets_by_status': {},
                      'offsets_other': array.array('Q'),
                      'recent_all': collections.deque(
-                         maxlen=_RESULT_RECENT_LIMIT),
+                         maxlen=_RESULT_RECENT_LIMIT if build_index else 0),
                      'recent_by_status': {},
                      'recent_other': collections.deque(
-                         maxlen=_RESULT_RECENT_LIMIT)}
+                         maxlen=_RESULT_RECENT_LIMIT if build_index else 0)}
             _RESULT_PROGRESS[cache_key] = state
         try:
             with open(path, 'rb') as handle:
                 handle.seek(state['offset'])
                 data = state['tail']
                 cursor = state['offset'] - len(state['tail'])
-                while True:
-                    chunk = handle.read(1024 * 1024)
+                # Stop at the observed EOF even if writers keep appending.
+                remaining = max(0, stat.st_size - state['offset'])
+                while remaining:
+                    chunk = handle.read(min(1024 * 1024, remaining))
                     if not chunk:
                         break
+                    remaining -= len(chunk)
                     data += chunk
                     lines = data.split(b'\n')
                     data = lines.pop()
@@ -1300,21 +1497,21 @@ def _result_progress(path):
                             continue
                         state['done'] += 1
                         status = str(row.get('status') or 'unknown')
-                        state['offsets'].append(row_offset)
-                        status_offsets = state['offsets_by_status'].setdefault(
-                            status, array.array('Q'))
-                        status_offsets.append(row_offset)
                         by_status = state['by_status']
                         by_status[status] = by_status.get(status, 0) + 1
                         state['recent'].append(row)
-                        state['recent_all'].append(row)
-                        status_rows = state['recent_by_status'].setdefault(
-                            status, collections.deque(
-                                maxlen=_RESULT_RECENT_LIMIT))
-                        status_rows.append(row)
-                        if status in _OTHER_RESULT_STATUSES:
-                            state['recent_other'].append(row)
-                            state['offsets_other'].append(row_offset)
+                        if state['indexed']:
+                            state['offsets'].append(row_offset)
+                            status_offsets = state['offsets_by_status'].setdefault(
+                                status, array.array('Q'))
+                            status_offsets.append(row_offset)
+                            state['recent_all'].append(row)
+                            status_rows = state['recent_by_status'].setdefault(
+                                status, collections.deque(maxlen=_RESULT_RECENT_LIMIT))
+                            status_rows.append(row)
+                            if status in _OTHER_RESULT_STATUSES:
+                                state['recent_other'].append(row)
+                                state['offsets_other'].append(row_offset)
                 state['offset'] = handle.tell()
                 state['tail'] = data
         except OSError:
@@ -1968,7 +2165,8 @@ def _multiprocess_result_progress(processes, data_dir=None):
     directory = data_dir or os.path.join(HERE, 'data')
     done, by_status, recent = 0, {}, []
     for index in range(max(1, int(processes or 1))):
-        child = _result_progress(os.path.join(directory, f'mp-p{index}.jsonl'))
+        child = _result_progress(
+            os.path.join(directory, f'mp-p{index}.jsonl'), build_index=False)
         done += int(child['done'])
         for key, value in child['by_status'].items():
             by_status[key] = by_status.get(key, 0) + int(value)
@@ -2140,7 +2338,8 @@ def _live_state_uncached():
     if running and processes > 1:
         progress = _multiprocess_result_progress(processes)
     else:
-        progress = (_result_progress(record.get('run_out') or STATE.get('run_out'))
+        progress = (_result_progress(
+            record.get('run_out') or STATE.get('run_out'), build_index=False)
                     if running else None)
     if running and stale:
         live_done = int(live.get('done') or 0)
@@ -2204,6 +2403,13 @@ def _live_state_uncached():
                         incomplete=max(0, total - done), finished=True,
                         status='complete' if done >= total else 'incomplete',
                         live_fallback=True)
+    # Keep the same task's known count through fresh zero startup frames too.
+    if running and not live.get('finished'):
+        live['total'] = max(int(live.get('total') or 0), _expected_total(record),
+                            int(live.get('done') or 0))
+        live['total_is_estimate'] = bool(
+            record.get('byte_stream') and not int(record.get('limit') or 0))
+        live['task_id'] = record.get('task_id') or ''
     live = _multiprocess_ip_pool(live)
     live['running'] = running
     live['pid'] = int(record['pid']) if running else None
@@ -2237,7 +2443,17 @@ def _live_state_uncached():
             live['proc_cpu_now'] = round(current_cores, 2)
     live['accounts'] = STATE['accounts']
     if not live.get('total') and not running:
-        live.setdefault('error', 'live.json 还没生成，先点「开始」')
+        # Unknown stream totals may still be zero when a worker fails. Keep
+        # terminal evidence visible; the generic error makes tick() return
+        # before updating the stopped state and hides the actual exception.
+        has_terminal_evidence = bool(
+            live.get('stop_error') or live.get('stop_exit_codes')
+            or live.get('status') in ('complete', 'incomplete', 'stopped', 'paused')
+            or STATE.get('last_process_exit_code') is not None)
+        if has_terminal_evidence:
+            live.pop('error', None)
+        else:
+            live.setdefault('error', 'live.json 还没生成，先点「开始」')
     return live
 
 
@@ -2295,14 +2511,24 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     anisette_timeout = flow_timeout
     limit = max(0, int(limit or 0))
     start_line = max(1, int(start_line or 1))
-    byte_stream = _use_byte_stream(accounts)
+    # The UI start_line is a physical line, never a valid-record ordinal.
+    # Non-first-line starts use the same byte path even if an index is ready.
+    if (resume_record and not resume_record.get('byte_stream') and start_line > 1):
+        return {'error': '旧索引任务的起始行语义不同，请按物理行新建任务'}
+    # A resumed task must keep the immutable reader/ledger mode selected when
+    # it was created. A sparse index may finish while the task is paused; that
+    # must not silently turn a byte-ledger resume into a new indexed run.
+    byte_stream = (bool(resume_record.get('byte_stream')) if resume_record
+                   else (_use_byte_stream(accounts) or start_line > 1))
     prepared = None
     if byte_stream:
         # Once validation starts, byte shards discover the exact total while
         # reading.  Stop the redundant full-file pre-scan so Windows startup
         # is not competing with a second reader for the same large file.
+        known = _SOURCE_PREPARATION.progress(accounts) or {}
+        account_total = (max(0, int(known.get('valid_total') or 0))
+                         if start_line == 1 else 0)
         _cancel_source_preparation(accounts)
-        account_total = 0
     else:
         account_info = analyse_accounts(accounts, wait=False)
         if account_info.get('error'):
@@ -2324,11 +2550,11 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         'device_max_uses': int(device_max_uses or 0),
         'otp_reuse': int(otp_reuse or 0),
         'total_concurrency': requested_total, 'debug_mode': bool(debug_mode),
-        'start_line': start_line,
+        'start_line': start_line, 'start_line_basis': 'physical',
     }
     task_spec = TaskSpec.from_stream_local(
         accounts, processes=processes, total_concurrency=requested_total,
-        limit=limit, offset=start_line - 1, timeout=flow_timeout,
+        limit=limit, offset=0 if byte_stream else start_line - 1, timeout=flow_timeout,
         retry=max(0, int(retry or 0)),
         settings={
             'verify_web': bool(verify_web),
@@ -2345,7 +2571,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
                      min(processes, actual_total_threads,
                          max(1, os.path.getsize(accounts))))
         threads = ((actual_total_threads + processes - 1) // processes)
-        total = limit
+        total = limit or account_total
     else:
         run_plan = TaskRunner(task_spec).plan_web_start(account_total)
         total = run_plan.effective_total
@@ -2766,7 +2992,7 @@ _UPLOAD_WORKERS_LOCK = threading.Lock()
 
 
 def _finish_uploaded_path(path, progress=None):
-    """Select a completed upload and build its exact reusable sparse index."""
+    """Select a safe completed upload and schedule its reusable index asynchronously."""
     with _LOCK:
         if is_running():
             STATE['pending_accounts'] = path
@@ -2958,7 +3184,8 @@ class Handler(BaseHTTPRequestHandler):
                 int((q.get('limit') or ['60'])[0] or 60),
                 (q.get('query') or [''])[0],
                 int((q.get('page') or ['1'])[0] or 1),
-                (q.get('task_id') or [''])[0]))
+                (q.get('task_id') or [''])[0],
+                preview=(q.get('preview') or ['1'])[0] != '0'))
         if self.path.startswith('/api/export'):
             from urllib.parse import urlparse, parse_qs
             q = parse_qs(urlparse(self.path).query)
@@ -3015,7 +3242,7 @@ class Handler(BaseHTTPRequestHandler):
                                'log_tail': tail_log()})
         self._send(PAGE.encode('utf-8'), 'text/html; charset=utf-8')
 
-    def _results(self, want, limit=60, query='', page=1, task_id=''):
+    def _results(self, want, limit=60, query='', page=1, task_id='', preview=False):
         """按状态分页查询当前任务或一个安全的历史任务标识。
 
         jsonl 是追加写的，历史批次都堆在同一个文件里；如果不过滤，
@@ -3025,7 +3252,9 @@ class Handler(BaseHTTPRequestHandler):
         limit = max(1, min(500, int(limit)))
         page = max(1, int(page or 1))
         want = (want or 'all').strip()
-        query = str(query or '').strip()[:128].casefold()
+        query = str(query or '').strip().casefold()
+        if not preview:
+            query = query[:128]
         task_id = str(task_id or '').strip()
         if task_id and not _TASK_ID_RE.fullmatch(task_id):
             return {'error': '历史任务标识无效', 'total': 0, 'rows': [],
@@ -3067,6 +3296,10 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             eligible_paths.append(path)
         paths = eligible_paths
+        if preview:
+            response = _bounded_result_preview(paths if scoped else [], want, query, limit)
+            response.update(scoped=scoped, task_id=task_id)
+            return response
         try:
             descriptors = [_resolve_result_ledger(path) for path in paths]
         except RuntimeError as exc:
@@ -3857,10 +4090,10 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
       </div>
 
       <div class="field">
-        <label>起始行</label>
+        <label>起始物理行</label>
         <input type="number" id="startLine" value="1" min="1" max="2147483647"
           placeholder="例如 450000">
-        <div class="hint">填 1 从文件开头；填 450000 则定位第 450,000 行并处理到文件末尾</div>
+        <div class="hint">空行和错误行也计入行号；填 1 从开头，填 450000 从第 450,000 物理行开始</div>
       </div>
 
       <div class="field">
@@ -3984,7 +4217,7 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
           <button class="btn ghost" id="currentResults" type="button">返回当前任务</button>
         </span></div>
         <span class="result-tools">
-          <input id="resultSearch" type="search" placeholder="搜索账号"
+          <input id="resultSearch" type="search" placeholder="输入完整邮箱查询（最多100条）" maxlength="254"
             autocomplete="off" style="width:180px;padding:5px 9px;font-size:12px">
           <button class="btn ghost" id="resultSearchBtn" type="button"
             style="padding:5px 12px;font-size:12px">查询</button>
@@ -4030,9 +4263,9 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
         </table>
       </div>
       <div class="result-pager">
-        <button class="btn ghost" id="resultPrev" type="button" disabled>上一页</button>
-        <span id="resultPageInfo">第 1 / 1 页</span>
-        <button class="btn ghost" id="resultNext" type="button" disabled>下一页</button>
+        <button class="btn ghost" id="resultPrev" type="button" hidden disabled>上一页</button>
+        <span id="resultPageInfo">仅显示前100条；更多结果请查询完整邮箱</span>
+        <button class="btn ghost" id="resultNext" type="button" hidden disabled>下一页</button>
       </div>
     </div>
   </div>
@@ -4223,6 +4456,12 @@ const fileInput = $('file');
 const cancelUploadBtn = $('cancelUpload');
 let activeUploadXhr = null;
 let uploadCancelRequested = false;
+let uploadSelectionPending = false;
+let taskStartPending = false;
+function syncStartButton(running = Boolean(LAST && LAST.running)){
+  // Preparing a selected file is not a reason to disable Start.
+  $('start').disabled = uploadSelectionPending || taskStartPending || running;
+}
 cancelUploadBtn.onclick = () => {
   uploadCancelRequested = true;
   cancelUploadBtn.disabled = true;
@@ -4273,6 +4512,7 @@ function formatRemainingSeconds(value){
 }
 
 async function upload(file){
+  if(uploadSelectionPending) return;
   const status = $('accInfo');
   const progress = $('uploadProgress');
   const bar = $('uploadBar');
@@ -4292,6 +4532,8 @@ async function upload(file){
     $('hint').style.color = 'var(--red)';
     return;
   }
+  uploadSelectionPending = true;
+  syncStartButton();
   progress.className = 'upload-prog show';
   bar.style.width = '0%';
   percentLabel.textContent = '0%';
@@ -4367,14 +4609,18 @@ async function upload(file){
     const res = state.result;
     if(!res || res.error) throw new Error((res&&res.error)||'账号分析没有返回结果');
     try{ localStorage.removeItem(resumeKey); }catch(e){}
+    shownAccounts = res.path || shownAccounts;
     renderAccounts(res);
-    await loadAccountHistory();
+    // Refreshing the history list must not hold the ready file's Start button.
+    loadAccountHistory().catch(()=>{});
     progress.classList.add('done');
     bar.style.width = '100%';
     percentLabel.textContent = '100%';
     detail.textContent = `已完成 · ${(file.size/1073741824).toFixed(2)} GB`;
     status.style.color = 'var(--green)';
-    $('hint').textContent = `已上传 ${res.name}：${num(res.total)} 条`;
+    $('hint').textContent = res.preparing
+      ? `已上传 ${res.name}：正在后台解析，可立即开始验证`
+      : `已上传 ${res.name}：可开始验证`;
     $('hint').style.color = 'var(--green)';
   }catch(e){
     const msg = e.message || e;
@@ -4391,6 +4637,8 @@ async function upload(file){
     $('hint').style.color = status.style.color;
   }finally{
     activeUploadXhr = null;
+    uploadSelectionPending = false;
+    syncStartButton();
     cancelUploadBtn.hidden = true;
     cancelUploadBtn.disabled = false;
     cancelUploadBtn.textContent = '取消上传';
@@ -4700,6 +4948,7 @@ function saveTaskSettings(){
 }
 
 async function start(){
+  if(uploadSelectionPending || taskStartPending || (LAST && LAST.running)) return;
   const settings = saveTaskSettings();
   const body = {threads:+$('threads').value, limit:0,
     total_concurrency:settings.totalConcurrency,
@@ -4712,20 +4961,27 @@ async function start(){
     device_max_uses:settings.deviceMaxUses,
     start_line:settings.startLine,
     debug_mode:$('debugMode').checked};
-  $('start').disabled = true; $('hint').textContent='启动中…';
+  taskStartPending = true;
+  syncStartButton();
+  $('hint').textContent='启动中…';
   $('hint').style.color = 'var(--dim)';
-  const res = await post('/api/start', body);
-  if(res.error){
-    $('hint').textContent = '✕ ' + res.error;
-    $('hint').style.color = 'var(--red)';
-    $('start').disabled = false;
-  }else{
-    resetResultsForNewTask(res.total);
-    applyDiagnosticState({enabled:false});
-    $('hint').textContent = '';
+  try{
+    const res = await post('/api/start', body);
+    if(res.error){
+      $('hint').textContent = '✕ ' + res.error;
+      $('hint').style.color = 'var(--red)';
+      $('start').disabled = false;
+    }else{
+      resetResultsForNewTask(res.total, res.task_id);
+      applyDiagnosticState({enabled:false});
+      $('hint').textContent = '';
+    }
+  }finally{
+    taskStartPending = false;
+    syncStartButton();
   }
 }
-function resetResultsForNewTask(total){
+function resetResultsForNewTask(total, taskId = ''){
   HIST = null;
   RESULT_TASK_ID = '';
   RESULT_TASK_LABEL = '';
@@ -4734,13 +4990,15 @@ function resetResultsForNewTask(total){
   $('filter').value = 'all';
   $('resultSearch').value = '';
   $('tblHint').textContent = '实时刷新';
-  $('resultPageInfo').textContent = '第 1 / 1 页';
+  $('resultPageInfo').textContent = '仅显示前100条';
   $('resultPrev').disabled = true;
   $('resultNext').disabled = true;
   showAccountTotal = false;
   accountPreparationActive = false;
   updateResultContext();
-  LAST = {running:true, finished:false, total:Number(total)||0, done:0, recent:[]};
+  const known = Number($('startLine').value || 1) === 1 ? accountParsedTotal : 0;
+  LAST = {running:true, finished:false, total:Math.max(Number(total)||0, known),
+          task_id:taskId || '', done:0, recent:[]};
   renderRows();
 }
 async function stop(){
@@ -4893,7 +5151,7 @@ $('filter').onchange = () => {
   loadHistory(want || 'all');
 };
 function submitResultSearch(){
-  RESULT_QUERY = $('resultSearch').value.trim();
+  RESULT_QUERY = $('resultSearch').value.trim().toLowerCase();
   RESULT_PAGE = 1;
   loadHistory($('filter').value || 'all');
 }
@@ -5119,10 +5377,16 @@ async function tick(){
   }
   const by = d.by_status || {};
   const done = Number(d.done) || 0;
-  const liveTotal = Math.max(Number(d.total) || 0, done);
+  const sameRunningTask = d.running && LAST && LAST.running &&
+    String(d.task_id || '') === String(LAST.task_id || '');
+  const liveTotal = Math.max(Number(d.total) || 0, done,
+    sameRunningTask ? Number(LAST.total)||0 : 0);
   const total = (!d.running && showAccountTotal)
     ? Math.max(accountParsedTotal, done) : liveTotal;
+  if(d.running) d.total = total;
   setStat('sTotal', total); setStat('sDone', done);
+  $('sTotal').title = d.total_is_estimate
+    ? '流式任务：当前为已发现/预解析数量，最终总数以读取完成为准' : '';
   setStat('sLeft', Math.max(0, total-done));
   $('sRate').textContent = (d.rate||0).toFixed(1);
   setStat('sValid', by.valid);
@@ -5134,10 +5398,12 @@ async function tick(){
     (count, status) => count + Number(by[status] || 0), 0));
   renderSkippedCount(by.duplicate_skipped);
 
-  const pct = total ? done/total*100 : 0;
-  $('bar').style.width = pct.toFixed(1)+'%';
-  $('pText').textContent = `${num(done)} / ${num(total)}`;
-  $('pPct').textContent = pct.toFixed(1)+'%';
+  const estimatedTotal = Boolean(d.running && d.total_is_estimate);
+  const pct = (!estimatedTotal && total) ? Math.min(100, done/total*100) : 0;
+  $('bar').style.width = estimatedTotal ? '0%' : pct.toFixed(1)+'%';
+  $('pText').textContent = estimatedTotal
+    ? `${num(done)} / 已发现 ${num(total)}` : `${num(done)} / ${num(total)}`;
+  $('pPct').textContent = estimatedTotal ? '读取中' : pct.toFixed(1)+'%';
   $('pSpeed').textContent = `${num(d.per_hour)} 条/小时`;
 
   const elapsed = Math.max(0, Math.floor(Number(d.elapsed)||0));
@@ -5238,7 +5504,7 @@ async function tick(){
       : `<span class="dot" style="background:#9ca3af"></span>已停止 · ${esc(stoppedReason)}`;
   // 只有确认状态后才改按钮；fetch 失败时保持原样，避免永久 disabled
   if(typeof d.running === 'boolean'){
-    $('start').disabled = d.running;
+    syncStartButton(d.running);
     $('pause').disabled = !d.running || Boolean(d.pause_requested);
     $('stop').disabled = !d.running;
     $('accountHistory').disabled = d.running;
@@ -5260,7 +5526,8 @@ async function tick(){
   if(!RESULT_TASK_ID && !RESULT_QUERY) loadHistory(want || 'all', true);
   else if(!HIST) renderRows();
 
-  if(d.accounts && d.accounts !== shownAccounts){
+  if(d.running && !uploadSelectionPending && !showAccountTotal &&
+     d.accounts && d.accounts !== shownAccounts){
     shownAccounts = d.accounts;
     loadAccounts(d.accounts);
   }
@@ -5272,6 +5539,7 @@ let TICK_RUNNING = false; // 慢请求时不叠加轮询，避免页面突然卡
 let HIST_SEQ = 0;
 let HIST_LOADING = false;
 let HIST_PENDING = null;
+let HIST_ABORT = null;
 let RESULT_PAGE = 1;
 let RESULT_QUERY = '';
 let RESULT_TASK_ID = '';
@@ -5423,35 +5691,62 @@ $('timeoutModal').addEventListener('click', e => {
 });
 
 async function loadHistory(want, quiet=false, requestedPage=RESULT_PAGE, requestedQuery=RESULT_QUERY){
-  const page = Math.max(1, Number(requestedPage)||1);
-  const query = String(requestedQuery||'');
-  if(HIST_LOADING){ HIST_PENDING = [want, quiet, page, query]; return; }
+  const page = 1;
+  const query = String(requestedQuery||'').trim().toLowerCase();
+  if(requestedQuery === RESULT_QUERY) RESULT_QUERY = query;
+  RESULT_PAGE = 1;
+  const taskId = RESULT_TASK_ID;
+  if(query && (query.length > 254 || !/^[^@\s]+@[^@\s]+$/.test(query))){
+    HIST = {preview:true, rows:[], shown:0, status:want, query, task_id:taskId, page:1};
+    $('tblHint').textContent = '请输入完整邮箱；不对海量结果做模糊扫描';
+    renderRows();
+    return;
+  }
+  if(HIST_LOADING){ HIST_PENDING = [want, quiet, page, query];
+    if(!quiet && HIST_ABORT) HIST_ABORT.abort();
+    return;
+  }
   HIST_LOADING = true;
   const seq = ++HIST_SEQ;
-  if(!quiet) $('tblHint').textContent = '查询中…';
+  const controller = new AbortController();
+  HIST_ABORT = controller;
+  const timeout = setTimeout(()=>controller.abort(), 10000);
+  if(!quiet) $('tblHint').textContent = query ? '正在按邮箱索引查询…' : '正在读取前100条…';
   try{
-    const task = RESULT_TASK_ID ? `&task_id=${encodeURIComponent(RESULT_TASK_ID)}` : '';
-    const r = await (await fetch(`/api/results?status=${encodeURIComponent(want)}&limit=100&page=${page}&query=${encodeURIComponent(query)}${task}`)).json();
+    const task = taskId ? `&task_id=${encodeURIComponent(taskId)}` : '';
+    const response = await fetch(`/api/results?preview=1&status=${encodeURIComponent(want)}&limit=100&page=1&query=${encodeURIComponent(query)}${task}`, {signal:controller.signal});
+    const r = await response.json();
+    if(response.ok === false || r.error) throw new Error(r.error || '结果查询失败');
     if(seq !== HIST_SEQ) return;
     const stillCurrent = want === ($('filter').value || 'all') &&
       query === RESULT_QUERY && page === RESULT_PAGE &&
       String(r.task_id||'') === RESULT_TASK_ID;
     if(!stillCurrent) return;
+    r.rows = Array.isArray(r.rows) ? r.rows.slice(0, 100) : [];
+    r.shown = r.rows.length;
+    r.preview = true; r.page = 1; r.has_prev = false; r.has_next = false;
     const changed = !HIST || HIST.revision !== r.revision ||
-      HIST.total !== r.total || HIST.query !== r.query || HIST.page !== r.page;
+      HIST.query !== r.query || HIST.status !== r.status ||
+      HIST.shown !== r.shown || HIST.has_more !== r.has_more;
     HIST = r;
-    RESULT_PAGE = Number(r.page || 1);
     $('tblHint').textContent = query
-      ? `查询到 ${num(r.total)} 条`
-      : RESULT_TASK_ID ? `历史任务共 ${num(r.total)} 条`
-      : `共 ${num(r.total)} 条·追加自动刷新`;
-    $('resultPageInfo').textContent = `第 ${num(r.page || 1)} / ${num(r.pages || 1)} 页`;
+      ? `邮箱匹配：显示 ${num(r.shown)} 条${r.has_more ? '（还有更多，仅展示前100条）' : ''}`
+      : `仅显示前 ${num(r.shown)} 条；更多结果请输入完整邮箱查询`;
+    $('resultPageInfo').textContent = '预览上限100条，不进行全量翻页';
     $('resultPrev').disabled = !r.has_prev;
     $('resultNext').disabled = !r.has_next;
     if(changed) renderRows();
   }catch(e){
-    if(!quiet){ HIST = null; $('tblHint').textContent = '查询失败'; renderRows(); }
+    if(seq === HIST_SEQ && query === RESULT_QUERY && taskId === RESULT_TASK_ID){
+      $('tblHint').textContent = e.name === 'AbortError' ? '查询已取消或超时，请重试' : e.message;
+      if(!quiet){
+        HIST = {preview:true, rows:[], shown:0, status:want, query, task_id:taskId, page:1};
+        renderRows();
+      }
+    }
   }finally{
+    clearTimeout(timeout);
+    if(HIST_ABORT === controller) HIST_ABORT = null;
     HIST_LOADING = false;
     if(HIST_PENDING){
       const pending = HIST_PENDING; HIST_PENDING = null;
@@ -5470,7 +5765,7 @@ function renderRows(){
                       : ((LAST && LAST.recent) || []).slice().reverse();
   const base = useHist ? Math.max(0, Number(HIST.total||0) - (RESULT_PAGE-1)*100)
                        : ((LAST && LAST.done) || 0);
-  $('rows').innerHTML = rec.length ? rec.map((r,i)=>rowHtml(r, base - i)).join('')
+  $('rows').innerHTML = rec.length ? rec.map((r,i)=>rowHtml(r, useHist && HIST.preview ? i + 1 : base - i)).join('')
     : `<tr><td colspan="17" style="text-align:center;color:#9ca3af;padding:24px">
         ${useHist ? '这个分类下还没有记录' : '还没有结果'}</td></tr>`;
 }
