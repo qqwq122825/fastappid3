@@ -1203,8 +1203,7 @@ def main():
     args.register_timeout = flow_timeout
     args.web_timeout = flow_timeout
     startup_started = time.monotonic()
-    success_registry = (SuccessfulAccountRegistry(args.success_registry)
-                        if args.success_registry else None)
+    success_registry = None
     startup_state = {
         'phase': 'device_scan', 'message': '正在扫描持久化设备',
         'process_ready': 1, 'process_total': 1,
@@ -1228,6 +1227,9 @@ def main():
             accounts=args.accounts, elapsed=startup_state['elapsed'])
 
     publish_startup()
+    if args.success_registry:
+        publish_startup('result_store', '正在连接共享结果库')
+        success_registry = SuccessfulAccountRegistry(args.success_registry)
     nofile_limit = ensure_open_file_limit(args.threads)
 
     _here = os.path.dirname(os.path.abspath(__file__))

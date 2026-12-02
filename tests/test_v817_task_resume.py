@@ -166,6 +166,35 @@ class TaskResumeTests(unittest.TestCase):
             handle.write(b'x')
         self.assertFalse(web._use_byte_stream(binary))
 
+    def test_start_during_preload_cancels_scan_and_launches_byte_stream(self):
+        commands = []
+
+        def fake_popen(cmd, **kwargs):
+            commands.append(list(cmd))
+            return _FakeProcess()
+
+        with mock.patch.object(web, 'is_running', return_value=False), \
+                mock.patch.object(web, '_cancel_source_preparation',
+                                  return_value=True) as cancel, \
+                mock.patch.object(web, '_ensure_source_preparation') as ensure, \
+                mock.patch.object(web, 'proxy_api',
+                                  return_value='https://proxy/{num}'), \
+                mock.patch.object(web, '_count_device_slots', return_value=0), \
+                mock.patch.object(web, 'set_diagnostic_capture'), \
+                mock.patch.object(web, 'set_debug_mode'), \
+                mock.patch.object(web, '_write_task_history_record'), \
+                mock.patch.object(web, '_pid_start_token', return_value='fixture'), \
+                mock.patch.object(web.subprocess, 'Popen', side_effect=fake_popen), \
+                mock.patch.object(web.os, 'getpgid', return_value=987654):
+            result = web.start_job(
+                self.accounts, 4, 0, processes=2, total_concurrency=8)
+
+        self.assertTrue(result['ok'])
+        cancel.assert_called_once_with(self.accounts)
+        ensure.assert_not_called()
+        self.assertIn('--byte-stream', commands[0])
+        self.assertEqual('0', commands[0][commands[0].index('--limit') + 1])
+
 
 if __name__ == '__main__':
     unittest.main()

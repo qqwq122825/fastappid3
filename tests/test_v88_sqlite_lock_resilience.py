@@ -20,8 +20,8 @@ class SqliteLockResilienceTests(unittest.TestCase):
             self.assertFalse(errors)
             check=SuccessfulAccountRegistry(path)
             self.assertEqual(12,len(check.winners()))
-            check._connection.close()
-            for r in registries:r._connection.close()
+            check.close()
+            for r in registries:r.close()
 
     def test_mark_success_waits_for_short_external_writer(self):
         with tempfile.TemporaryDirectory() as d:
@@ -33,7 +33,7 @@ class SqliteLockResilienceTests(unittest.TestCase):
                 result.append(r.mark_success('a@b.com',1,'pw'))))
             t.start();time.sleep(.15);blocker.rollback();blocker.close();t.join(5)
             self.assertEqual([True],result);self.assertFalse(errors)
-            r._connection.close()
+            r.close()
 
     def test_byte_ledger_source_uses_sixty_second_busy_timeout(self):
         source=(Path(__file__).parents[1]/'gsanode'/'local_ledger.py').read_text('utf-8')

@@ -76,6 +76,13 @@ class IndexedSourcePreparationTests(unittest.TestCase):
             self.assertGreater(max(partials), 0)
             self.assertEqual(120_000, service.lookup(path).total)
 
+    def test_preload_count_is_rendered_only_in_dashboard_total(self):
+        self.assertNotIn('`已解析 ${num(a.total)} 条', web.PAGE)
+        self.assertIn("setStat('sTotal', accountParsedTotal)", web.PAGE)
+        self.assertIn('Number(a.valid_total ?? a.total)', web.PAGE)
+        self.assertIn("$('accInfo').textContent = '';", web.PAGE)
+        self.assertNotIn("const label = counts.complete ? '账号总数' : '已解析账号'", web.PAGE)
+
     def test_large_bounded_prefetch_replaces_ten_thousand_window(self):
         self.assertEqual(262_144, simple.STREAM_READ_AHEAD_RECORDS)
         self.assertEqual(524_288, simple.STREAM_MAX_QUEUED_RECORDS)

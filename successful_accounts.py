@@ -81,6 +81,11 @@ class SuccessfulAccountRegistry:
         while True:
             setup = self._connect()
             try:
+                existing = {row[0] for row in setup.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND "
+                    "name IN ('winners','metadata','claims')")}
+                if existing == {'winners', 'metadata', 'claims'}:
+                    return
                 setup.executescript("""
                   CREATE TABLE IF NOT EXISTS winners(
                     email TEXT PRIMARY KEY, source_row_id TEXT NOT NULL,
@@ -102,7 +107,17 @@ class SuccessfulAccountRegistry:
             finally:
                 setup.close()
 
+    def close(self):
+        """Close the process-local connection after parent preflight or tests."""
+        with self._lock:
+            connection = self._connection
+            self._connection = None
+        if connection is not None:
+            connection.close()
+
     def _db(self):
+        if self._connection is None:
+            raise RuntimeError('successful-account registry is closed')
         return self._connection
 
     def winner(self, email):

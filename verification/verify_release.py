@@ -31,7 +31,7 @@ for ut in (1,2,4):
  rule=resolve_spd_rule('repair',facts);assert rule['override_status']==('need_2fa' if ut==4 else 'valid')
  assert inspect_verified_spd(srp,{'M2':b'WRONG','spd':blob})['status']=='unverified_M2'
 import simple,web
-assert web.APP_VERSION=='2026.12.03.8.26'
+assert web.APP_VERSION=='2026.12.03.8.27'
 assert simple._OS=='Mac OS X;10.13.6;17G65'
 assert simple._UA=='akd/1.0 CFNetwork/902.2 Darwin/17.7.0'
 for au in ('secondaryAuth','repair'):

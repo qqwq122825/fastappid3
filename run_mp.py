@@ -30,7 +30,8 @@ from gsanode import (PreparationService, TaskRunner, TaskSpec,
                      line_start_offset, plan_byte_shards, prefix_plan)  # noqa: E402
 from platform_runtime import (atomic_json_replace, utf8_child_environment,
                               venv_python)  # noqa: E402
-from successful_accounts import compact_successful_accounts  # noqa: E402
+from successful_accounts import (SuccessfulAccountRegistry,
+                                 compact_successful_accounts)  # noqa: E402
 PYTHON = venv_python(HERE)
 DATA = os.path.join(HERE, 'data')
 LIVE = os.path.join(DATA, 'live.json')
@@ -805,6 +806,12 @@ def main():
     if not jobs:
         raise SystemExit(f'没有可处理的账号：文件 {args.accounts} 在 offset={args.offset} '
                          f'之后没有记录（共 {total} 条）')
+    if args.success_registry:
+        # Create the schema and switch to WAL once in the parent.  Without this
+        # preflight, 12 Windows workers can all wait on the same first-open
+        # SQLite transition before any child publishes its startup frame.
+        registry = SuccessfulAccountRegistry(args.success_registry)
+        registry.close()
     expected_total = (total if args.byte_stream else
                       sum(job['limit'] for job in jobs))
     procs = spawn(args, jobs)

@@ -58,7 +58,7 @@ TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 TASK_RUNS_DIR = os.path.join(HERE, 'data', 'tasks')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-macos14-4-1-macosx')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.12.03.8.26'
+APP_VERSION = '2026.12.03.8.27'
 LOCAL_FILE_ACCESS = os.environ.get('GSA_LOCAL_FILE_ACCESS', '').strip().lower() in (
     '1', 'true', 'yes', 'on')
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
@@ -428,6 +428,7 @@ STATE = {
 _ACCOUNT_CACHE = {}
 _SOURCE_PREPARATION = PreparationService(SOURCE_INDEX_DIR)
 _SOURCE_PREP_WORKERS = set()
+_SOURCE_PREP_CANCEL = {}
 _SOURCE_PREP_WORKERS_LOCK = threading.Lock()
 _LOCK = threading.Lock()
 PASSWORD = 'mtx123'          # 默认密码，--password 或 GSA_PASSWORD 可改
@@ -716,14 +717,25 @@ def _analysis_from_prepared(prepared):
     }
 
 
-def _source_preparation_worker(path):
+class _PreparationCancelled(RuntimeError):
+    pass
+
+
+def _source_preparation_worker(path, cancel_event):
+    def progress(_done, _total):
+        if cancel_event.is_set():
+            raise _PreparationCancelled('verification switched to byte streaming')
+
     try:
-        _SOURCE_PREPARATION.prepare(path)
+        _SOURCE_PREPARATION.prepare(path, progress=progress)
     except Exception:  # durable progress already records the failure type
         pass
     finally:
         with _SOURCE_PREP_WORKERS_LOCK:
-            _SOURCE_PREP_WORKERS.discard(os.path.realpath(path))
+            real = os.path.realpath(path)
+            _SOURCE_PREP_WORKERS.discard(real)
+            if _SOURCE_PREP_CANCEL.get(real) is cancel_event:
+                _SOURCE_PREP_CANCEL.pop(real, None)
 
 
 def _ensure_source_preparation(path):
@@ -734,9 +746,23 @@ def _ensure_source_preparation(path):
     with _SOURCE_PREP_WORKERS_LOCK:
         if real in _SOURCE_PREP_WORKERS:
             return False
+        cancel_event = threading.Event()
         _SOURCE_PREP_WORKERS.add(real)
-    threading.Thread(target=_source_preparation_worker, args=(real,),
+        _SOURCE_PREP_CANCEL[real] = cancel_event
+    threading.Thread(target=_source_preparation_worker,
+                     args=(real, cancel_event),
                      daemon=True, name='source-preparation').start()
+    return True
+
+
+def _cancel_source_preparation(path):
+    """Stop the redundant full scan when validation takes ownership."""
+    real = os.path.realpath(path)
+    with _SOURCE_PREP_WORKERS_LOCK:
+        event = _SOURCE_PREP_CANCEL.get(real)
+    if event is None:
+        return False
+    event.set()
     return True
 
 
@@ -757,7 +783,11 @@ def analyse_accounts(path, progress=None, wait=True):
             data = _analysis_from_prepared(prepared)
             _ACCOUNT_CACHE.update(index_path=cache_key, data=data)
             return data
-        _ensure_source_preparation(real)
+        running_byte_stream = (
+            is_running() and os.path.realpath(STATE.get('accounts') or '') == real
+            and bool(STATE.get('byte_stream')))
+        if not running_byte_stream:
+            _ensure_source_preparation(real)
         state = _SOURCE_PREPARATION.progress(real) or {}
         partial_valid = int(state.get('valid_total') or 0)
         partial_bad = int(state.get('format_errors') or 0)
@@ -2268,10 +2298,10 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     byte_stream = _use_byte_stream(accounts)
     prepared = None
     if byte_stream:
-        # The browser normally starts this scan as soon as it opens. Direct
-        # API callers get the same background preparation without delaying
-        # the first verification run.
-        _ensure_source_preparation(accounts)
+        # Once validation starts, byte shards discover the exact total while
+        # reading.  Stop the redundant full-file pre-scan so Windows startup
+        # is not competing with a second reader for the same large file.
+        _cancel_source_preparation(accounts)
         account_total = 0
     else:
         account_info = analyse_accounts(accounts, wait=False)
@@ -4222,13 +4252,11 @@ function renderUploadCounts(counts, kind='txt'){
   const target = $('uploadCounts');
   if(!counts || !counts.available){
     target.textContent = kind === 'zip'
-      ? 'ZIP 上传完成后安全解压；任务开始后边读取边验证'
-      : '上传阶段只写盘；上传后校验文件，任务开始后约1万条有界窗口边读边验证';
+      ? 'ZIP 上传完成后安全解压并立即后台解析；期间可直接开始验证'
+      : '上传完成后立即后台解析；总数持续增加，期间可直接开始验证';
     return;
   }
-  const label = counts.complete ? '账号总数' : '已解析账号';
-  target.textContent = `${label}：${num(Number(counts.accounts || 0))} 条\n` +
-    `总行数：${num(Number(counts.physical_lines || 0))} 行 · 空行：${num(Number(counts.empty_lines || 0))} 行\n` +
+  target.textContent = `总行数：${num(Number(counts.physical_lines || 0))} 行 · 空行：${num(Number(counts.empty_lines || 0))} 行\n` +
     `格式异常：${num(Number(counts.format_errors || 0))} 行` +
     (counts.complete ? ' · 统计完成' : ' · 以服务器已接收完整行计数');
 }
@@ -4396,21 +4424,26 @@ function uploadPart(uploadId, offset, blob, onProgress){
 
 let accountPreparationActive = false;
 let accountLoadRunning = false;
+let accountParsedTotal = 0;
+let showAccountTotal = false;
 function renderAccounts(a){
   if(!a || a.error){ $('accInfo').textContent = a ? a.error : ''; return; }
   accountPreparationActive = Boolean(a.preparing);
   if(a.empty_selection){
+    accountParsedTotal = 0;
+    showAccountTotal = false;
     $('accName').textContent = '未选择';
     $('accInfo').textContent = '请上传账号文件，或从服务器历史文件中选择';
+    setStat('sTotal', 0);
     renderUploadCounts(null);
     return;
   }
   $('accName').textContent = a.name || '';
   renderUploadCounts(a.upload_counts);
-  $('accInfo').textContent = a.preparing
-    ? `已解析 ${num(a.total)} 条 · ${Math.min(100,Math.floor(100*Number(a.processed||0)/Math.max(1,Number(a.process_total||0))))}% · 可立即开始验证`
-    : num(a.total)+' 条'+(a.format_error ? ' · 格式异常 '+a.format_error : '')+
-      (a.index_format_version ? ' · 已建立下标索引' : '');
+  accountParsedTotal = Math.max(0, Number(a.valid_total ?? a.total)||0);
+  showAccountTotal = true;
+  $('accInfo').textContent = '';
+  if(!(LAST && LAST.running)) setStat('sTotal', accountParsedTotal);
 }
 
 let accountHistoryFiles = [];
@@ -4704,6 +4737,8 @@ function resetResultsForNewTask(total){
   $('resultPageInfo').textContent = '第 1 / 1 页';
   $('resultPrev').disabled = true;
   $('resultNext').disabled = true;
+  showAccountTotal = false;
+  accountPreparationActive = false;
   updateResultContext();
   LAST = {running:true, finished:false, total:Number(total)||0, done:0, recent:[]};
   renderRows();
@@ -5084,7 +5119,9 @@ async function tick(){
   }
   const by = d.by_status || {};
   const done = Number(d.done) || 0;
-  const total = Math.max(Number(d.total) || 0, done);
+  const liveTotal = Math.max(Number(d.total) || 0, done);
+  const total = (!d.running && showAccountTotal)
+    ? Math.max(accountParsedTotal, done) : liveTotal;
   setStat('sTotal', total); setStat('sDone', done);
   setStat('sLeft', Math.max(0, total-done));
   $('sRate').textContent = (d.rate||0).toFixed(1);
