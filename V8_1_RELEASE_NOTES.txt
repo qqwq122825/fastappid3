@@ -1,7 +1,0 @@
-V8.1 / 2026.12.01.8.1
-
-V8.1后期降速诊断：
-- data/live-diagnostics.jsonl 每约5秒追加一帧，任务开始时清空旧主日志。
-- 同时记录扫描窗口速度、验证窗口速度、已发现领先量、未发现数、调度队列、写盘队列、设备、公共头、重试与延迟。
-- bottleneck 自动分类：source_scan_supply / result_writer_backpressure / device_registration / public_header / retry_backoff / apple_latency / tail_drain / balanced。
-- 日志达到64MiB时轮换为 live-diagnostics.jsonl.1，不记录账号或密码。
