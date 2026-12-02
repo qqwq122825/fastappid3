@@ -20,8 +20,9 @@ import sys
 import threading
 import time
 
-from simple import (device_profile, load_accounts, local_exception_result,
-                    proxy_api_default, refine_status, retry_kind)
+from simple import (device_profile, finalize_retry_exhausted, load_accounts,
+                    local_exception_result, proxy_api_default, refine_status,
+                    retry_kind)
 
 
 _SECRET_RE = None
@@ -422,6 +423,8 @@ async def run(args) -> int:
                         kind, why = retry_kind(result, status)
                         if kind is None or attempts > args.retry:
                             retry_reason = why if attempts > 1 else ''
+                            if kind is not None and attempts > args.retry:
+                                finalize_retry_exhausted(result)
                             break
                         retry_reason = why
                         await close_transport(transport)

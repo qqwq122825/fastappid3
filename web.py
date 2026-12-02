@@ -58,7 +58,7 @@ TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 TASK_RUNS_DIR = os.path.join(HERE, 'data', 'tasks')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-macos14-4-1-macosx')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.12.03.8.30'
+APP_VERSION = '2026.12.03.8.31'
 LOCAL_FILE_ACCESS = os.environ.get('GSA_LOCAL_FILE_ACCESS', '').strip().lower() in (
     '1', 'true', 'yes', 'on')
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
@@ -72,6 +72,7 @@ EXPORT_STATUS_LABELS = {
     'all': '全部', 'valid': '密码正确',
     'wrong_password': '密码错误', 'locked': '已锁定',
     'security_lock': '安全锁定', 'not_active': '未激活',
+    'suspicious': '可疑',
     'need_2fa': '双重验证', 'not_found': '不存在',
     'timeout': '超时', 'other': '其他',
     'duplicate_skipped': '同邮箱已跳过',
@@ -79,7 +80,7 @@ EXPORT_STATUS_LABELS = {
 }
 # 导出用的稳定分类顺序：先业务结论，再异常，最后未判定。
 EXPORT_STATUS_ORDER = (
-    'valid', 'wrong_password', 'locked', 'security_lock', 'not_active',
+    'valid', 'wrong_password', 'locked', 'security_lock', 'not_active', 'suspicious',
     'need_2fa', 'need_mac', 'not_found', 'timeout', 'duplicate_skipped',
     'undetermined', 'error',
 )
@@ -4173,6 +4174,7 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
           <div class="stat"><div class="k">密码错误</div><div class="v v-red" id="sWrong">0</div></div>
           <div class="stat"><div class="k">锁定</div><div class="v v-amber" id="sLock">0</div></div>
           <div class="stat"><div class="k">未激活</div><div class="v v-amber" id="sInactive">0</div></div>
+          <div class="stat"><div class="k">可疑</div><div class="v v-amber" id="sSuspicious">0</div></div>
           <div class="stat"><div class="k">双重验证</div><div class="v" id="s2fa">0</div></div>
           <div class="stat"><div class="k">不存在</div><div class="v" id="sNF">0</div></div>
           <div class="stat"><div class="k">超时</div><div class="v v-gray" id="sTO">0</div></div>
@@ -4227,6 +4229,7 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
             <option value="wrong_password">密码错误</option>
             <option value="locked">锁定</option>
             <option value="not_active">未激活</option>
+            <option value="suspicious">可疑</option>
             <option value="need_2fa">双重验证</option>
             <option value="not_found">不存在</option>
             <option value="timeout">超时</option>
@@ -4371,9 +4374,9 @@ const OTHER_RESULT_STATUSES = __OTHER_RESULT_STATUSES__;
 const cls = s => !s ? 'b-gray'
   : ['valid'].includes(s) ? 'b-green'
   : ['wrong_password','not_found'].includes(s) ? 'b-red'
-  : ['locked','security_lock','not_active','need_2fa','need_mac'].includes(s) ? 'b-amber'
+  : ['locked','security_lock','not_active','suspicious','need_2fa','need_mac'].includes(s) ? 'b-amber'
   : ['timeout'].includes(s) ? 'b-gray' : 'b-blue';
-const statusLabel = s => ({valid:'密码正确',not_active:'未激活',
+const statusLabel = s => ({valid:'密码正确',not_active:'未激活',suspicious:'可疑',
   duplicate_skipped:'同邮箱已成功，自动跳过'})[s] || s;
 const webStatusLabel = s => ({
   valid:'密码正确',
@@ -5392,6 +5395,7 @@ async function tick(){
   setStat('sValid', by.valid);
   setStat('sWrong', by.wrong_password); setStat('sLock', by.locked);
   setStat('sInactive', by.not_active);
+  setStat('sSuspicious', by.suspicious);
   setStat('s2fa', by.need_2fa); setStat('sNF', by.not_found);
   setStat('sTO', by.timeout);
   setStat('sOther', OTHER_RESULT_STATUSES.reduce(

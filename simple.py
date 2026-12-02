@@ -790,6 +790,7 @@ DEVICE_ENVIRONMENT_REASON = (
 
 # Apple 对部分账号要求"必须用真 Mac 登录"，GSA 通道满足不了，不重试也不改判
 EC_NEED_MAC = -23782
+EC_COMPLETE_SUSPICIOUS = -20970
 
 # macOS Sonoma candidate profile. Only newly allocated identities use this profile.
 # Keep version/build/UA/model together; never rewrite a provisioned old identity.
@@ -805,12 +806,34 @@ def device_profile(pool, slot):
     return assign_device_profile(pool, slot)
 
 
+def suspicious_complete_result(result):
+    """Return true only for the ambiguous post-init -20970 response.
+
+    Reaching complete proves that init supplied an SRP challenge, but a
+    complete error without a verified M2 does not prove that the password was
+    accepted.  Apple has returned a later correct/wrong-password verdict for
+    some of these rows, so they must rotate IP and remain separate from a
+    confirmed init/iForgotAppleIdLocked lock.
+    """
+    if result_stage(result) != 'complete':
+        return False
+    if result.get('password_verified') is True:
+        return False
+    try:
+        return int(result.get('apple_ec')) == EC_COMPLETE_SUSPICIOUS
+    except (TypeError, ValueError):
+        return False
+
+
 def refine_status(result, bucket):
     """在 result_bucket 之上补一个明确的分类：-23782 = 需要真机。"""
     from fastcheck.status import verified_spd_bucket, explicit_au_bucket
     spd_bucket = verified_spd_bucket(result)
     if spd_bucket is not None:
         return spd_bucket
+    if (bucket == 'suspicious'
+            or result.get('retry_exhausted') == 'complete_ec_-20970'):
+        return 'suspicious'
     au_bucket = explicit_au_bucket(result)
     if au_bucket is not None:
         return au_bucket
@@ -832,6 +855,12 @@ def retry_kind(result, bucket):
       RETRY_DEVICE                            → 删除当前设备并重新注册
       RETRY_NONE                              → 结果明确，不重试
     """
+    # complete/-20970 is not treated like init/iForgotAppleIdLocked.  It has
+    # already passed init, has no verified M2, and is allowed the same IP
+    # rotation budget as a timeout before becoming a suspicious final result.
+    if (bucket not in ('valid', 'need_2fa')
+            and suspicious_complete_result(result)):
+        return RETRY_TIMEOUT, 'complete_ec=-20970'
     if bucket in ('wrong_password', 'locked', 'security_lock', 'not_active',
                   'not_found', 'valid', 'need_2fa', 'need_mac'):
         return RETRY_NONE, ''                    # 明确结论，重试没意义
@@ -862,7 +891,12 @@ def retry_kind(result, bucket):
 
 
 def finalize_retry_exhausted(result):
-    """Keep legacy account-information rows in the explicit not-found bucket."""
+    """Convert exhausted ambiguous responses into durable final categories."""
+    if suspicious_complete_result(result):
+        result['suspicious_original_status'] = str(result.get('status') or '')
+        result['retry_exhausted'] = 'complete_ec_-20970'
+        result['status'] = 'suspicious'
+        return result
     from fastcheck.status import account_information_incorrect
     if account_information_incorrect(result):
         result['retry_exhausted'] = 'account_information_incorrect'

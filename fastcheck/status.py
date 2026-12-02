@@ -110,10 +110,16 @@ def result_bucket(result):
     spd_bucket = verified_spd_bucket(result)
     if spd_bucket is not None:
         return spd_bucket
+    # A complete/-20970 result is only promoted here after its normal retry
+    # budget has been exhausted.  Keep it separate even if that ambiguous
+    # response also happened to carry an AU field.
+    status = result.get('status')
+    if (status == 'suspicious'
+            or result.get('retry_exhausted') == 'complete_ec_-20970'):
+        return 'suspicious'
     au_bucket = explicit_au_bucket(result)
     if au_bucket is not None:
         return au_bucket
-    status = result.get('status')
     try:
         apple_ec = int(result.get('apple_ec'))
     except (TypeError, ValueError):
@@ -155,7 +161,7 @@ def result_bucket(result):
 
 
 def snapshot(total, results, active=0):
-    counts = {key: 0 for key in ('valid','wrong_password','need_2fa','locked','not_active','timeout','not_found','undetermined')}
+    counts = {key: 0 for key in ('valid','wrong_password','need_2fa','locked','not_active','suspicious','timeout','not_found','undetermined')}
     processed = 0
     for result in results.values():
         if result.get('attempts', 1) <= 0 or result.get('status') == 'not_started':
@@ -174,6 +180,7 @@ def status_tokens(counts, elapsed, phase, devices=None):
               f'密码正确:{counts["valid"]}',f'密码错误:{counts["wrong_password"]}',
               f'双重:{counts["need_2fa"]}',f'锁定:{counts["locked"]}',
               f'未激活:{counts["not_active"]}',
+              f'可疑:{counts["suspicious"]}',
               f'请重试:{counts["timeout"]}',
               f'不存在:{counts["not_found"]}',
               f'其他错误:{counts["undetermined"]}',

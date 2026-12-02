@@ -55,7 +55,7 @@ AU_PAGE = r'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <body><main><header><h1>AU 查看</h1><a href="/">返回结果页</a></header>
 <section class="card"><b>AU 不是 complete 专属，也不能仅凭存在 AU 就判断双重验证</b>
 <p class="hint">当前观察到：<code>iForgotAppleIdLocked</code>（init 锁定提示）、<code>repair</code>、<code>secondaryAuth</code>、<code>trustedDeviceSecondaryAuth</code>，以及字段缺失。这里只列已观察值，不是 Apple 完整枚举。</p>
-<div class="note">明确区分：字段缺失、空白、null、真实字符串 <code>none</code>、未收到响应、旧记录未采集。分类顺序：已验证 SPD 优先；au=iForgotAppleIdLocked 直接判锁定；其他情况再按原因兜底；可选 Web 仍为最终结论。</div></section>
+<div class="note">明确区分：字段缺失、空白、null、真实字符串 <code>none</code>、未收到响应、旧记录未采集。分类顺序：已验证 SPD 优先；init 的 au=iForgotAppleIdLocked 直接判锁定；通过 init 后在 complete 返回 ec=-20970 的记录先换 IP 重试，重试耗尽仍相同则归入“可疑”；其他情况再按原因兜底；可选 Web 仍为最终结论。</div></section>
 <section class="card"><div class="tools"><input id="query" placeholder="搜索账号（仅用于筛选，不在此页展示）"><button id="search">查询</button><button id="refresh">刷新</button><span id="info" class="hint"></span></div>
 <p id="scope" class="hint"></p><div id="summary"></div></section>
 <section class="card"><div class="scroll"><table><thead><tr><th>结果行</th><th>阶段</th><th>原始 AU</th><th>EC</th><th>HSC</th><th>HTTP</th><th>SPD</th><th>ut / authmode</th><th>GSA 尝试 / Web 尝试</th><th>最终分类</th></tr></thead><tbody id="rows"></tbody></table></div>
