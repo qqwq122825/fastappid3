@@ -842,10 +842,41 @@ def _once(email: str, password: str, proxy: str | None, timeout: float,
             verdict, detail = "need_2fa", f"au={auth_type[:80]}"
         else:
             detail = ""
+        spd_facts = None
+        spd_rule = None
+        if os.environ.get("GSA_SPD_CLASSIFY", "1") == "1":
+            try:
+                from .spd_rules import inspect_verified_spd, resolve_spd_rule
+                spd_facts = inspect_verified_spd(srp, final_response)
+                spd_rule = resolve_spd_rule(auth_type, spd_facts)
+                if spd_rule.get("override_status") is not None:
+                    verdict = spd_rule["override_status"]
+                    detail = "au=" + (auth_type or "none") + "; " + spd_rule["reason"]
+            except Exception as rule_error:
+                spd_facts = {"status": "inspection_error", "error_type": type(rule_error).__name__}
         result = _result(verdict, detail, started, stage="complete")
+        if spd_facts is not None:
+            result.update(spd_facts=spd_facts, spd_rule=spd_rule,
+                          gsa_spd_decided=bool(spd_rule and spd_rule.get("resolved")),
+                          account_two_factor_status=(spd_rule or {}).get("account_two_factor_status", "unknown"))
+        spd = final_response.get("spd")
+        spd_bytes = len(spd) if isinstance(spd, bytes) else None
         result.update(password_verified=True,
+                      spd_bytes=spd_bytes,
                       two_factor_status="required" if verdict == "need_2fa" else "unknown",
                       auth_type=(auth_type[:80] if auth_type else "none"))
+        if os.environ.get("GSA_SPD_CAPTURE_DIR"):
+            try:
+                from .spd_capture import capture_verified_spd
+                result["spd_capture"] = capture_verified_spd(
+                    srp, final_response, http=done.http_status,
+                    session_id=getattr(session, "_diagnostic_id", None),
+                    init_i=response.get("i"), init_sp=response.get("sp"),
+                    client_info=_client_info(ident), user_agent=ident.get("User-Agent"))
+            except Exception as capture_error:
+                # Diagnostics must not change the authentication result or leak data.
+                result["spd_capture"] = {"status": "capture_error",
+                                         "error_type": type(capture_error).__name__}
         return result
     result = _result(verdict, detail, started, stage="complete")
     return _with_apple_message(result, status2, email, password, proxy, ident)

@@ -27,13 +27,15 @@ from simple import (histogram_median, histogram_value_at, proxy_api_default,
                     write_startup_live)     # noqa: E402  凭据统一从 secrets/env 读
 from fastcheck.devices import registered_device_slots  # noqa: E402
 from gsanode import (PreparationService, TaskRunner, TaskSpec,
-                     plan_byte_shards, prefix_plan)  # noqa: E402
+                     line_start_offset, plan_byte_shards, prefix_plan)  # noqa: E402
 from platform_runtime import (atomic_json_replace, utf8_child_environment,
                               venv_python)  # noqa: E402
 from successful_accounts import compact_successful_accounts  # noqa: E402
 PYTHON = venv_python(HERE)
 DATA = os.path.join(HERE, 'data')
 LIVE = os.path.join(DATA, 'live.json')
+DIAGNOSTIC_FLAG = os.path.join(DATA, 'diagnostic.enabled')
+DIAGNOSTIC_RESULT = os.path.join(DATA, 'diagnostic-result.json')
 WORKER = os.path.join(HERE, 'simple.py')
 _LIVE_PUBLISH_WARNING_AT = 0.0
 
@@ -171,6 +173,8 @@ def spawn(args, jobs):
                '--api', args.api]
         if args.success_registry:
             cmd += ['--success-registry', args.success_registry]
+        if args.pause_file:
+            cmd += ['--pause-file', args.pause_file]
         if job.get('byte_plan'):
             cmd += ['--byte-plan', job['byte_plan'],
                     '--byte-shard', str(job['byte_shard']),
@@ -251,6 +255,12 @@ def terminal_outcome(complete, jobs, termination_signal=None, child_stops=None):
             'stop_message': f'收到终止信号 {termination_signal}',
             'stop_exit_codes': exit_codes,
         }
+    paused = next((item for item in child_stops
+                   if item.get('stop_reason') == 'paused'), None)
+    if paused is not None:
+        return {'stop_reason': 'paused',
+                'stop_message': '任务已暂停；已领取线程已完成，可继续运行',
+                'stop_exit_codes': exit_codes, 'child_stops': child_stops}
     caught = next((item for item in child_stops
                    if item.get('stop_reason') == 'caught_error'), None)
     if caught is not None:
@@ -525,6 +535,133 @@ def merge(jobs, started, expected_total=0, wall_started=None):
     }
 
 
+DIAGNOSTIC_LOG_MAX_BYTES = 64 * 1024 * 1024
+
+
+def diagnostic_capture_enabled(path=DIAGNOSTIC_FLAG, result_path=DIAGNOSTIC_RESULT,
+                               now=None):
+    """Honor the 60-second request and publish a ready marker at completion."""
+    if not os.path.isfile(path):
+        return False
+    try:
+        with open(path, encoding='utf-8') as handle:
+            request = json.load(handle)
+        deadline = float(request.get('deadline') or 0)
+    except (OSError, ValueError, TypeError):
+        deadline = 0
+    if deadline > (time.time() if now is None else float(now)):
+        return True
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    try:
+        atomic_json_replace(result_path, {
+            'ready_at': time.time(), 'log': 'data/live-diagnostics.jsonl'})
+    except OSError:
+        pass
+    return False
+
+
+def build_diagnostic_snapshot(jobs, payload, previous=None, now=None):
+    """Aggregate child supply/validation queues and classify the current bottleneck."""
+    now = time.monotonic() if now is None else float(now)
+    children = [value for value in (read_live(job['live']) for job in jobs) if value]
+    discovered = source_offset = source_size = 0
+    scheduler = {key: 0 for key in ('ready', 'delayed', 'inflight', 'admitted',
+                                     'admitted_bytes', 'completed')}
+    result_size = result_max = producer_done = 0
+    for child in children:
+        source = child.get('source_read') or {}
+        discovered += int(source.get('discovered_valid') or child.get('total') or 0)
+        start = int(source.get('range_start') or 0)
+        end = int(source.get('range_end') or start)
+        offset = int(source.get('actual_next_line_offset') or start)
+        source_offset += max(0, offset - start)
+        source_size += max(0, end - start)
+        queue = child.get('scheduler') or {}
+        for key in scheduler:
+            scheduler[key] += int(queue.get(key) or 0)
+        producer_done += bool(queue.get('producer_done'))
+        result = child.get('result_queue') or {}
+        result_size += int(result.get('size') or 0)
+        result_max += int(result.get('max') or 0)
+    done = int(payload.get('done') or 0); total = int(payload.get('total') or 0)
+    elapsed = float(payload.get('elapsed') or 0); previous = previous or {}
+    seconds = max(.001, now - float(previous.get('at') or now))
+    verify_window = max(0, done - int(previous.get('done') or done)) / seconds
+    scan_window = max(0, discovered - int(previous.get('discovered') or discovered)) / seconds
+    byte_window = max(0, source_offset - int(previous.get('source_offset') or source_offset)) / seconds / 1048576
+    stages = dict(((payload.get('worker_stages') or {}).get('current') or {}))
+    apple = int(stages.get('apple_check') or 0); devices = int(stages.get('device') or 0)
+    headers = int(stages.get('header_fetch') or 0); writers = int(stages.get('result_write') or 0)
+    retries = int(stages.get('retry_ip') or 0) + int(stages.get('retry_backoff') or 0)
+    total_threads = max(1, int(payload.get('total_threads') or payload.get('threads') or 1))
+    lead = max(0, discovered - done); remaining = max(0, total - done)
+    scan_caught = bool(producer_done < len(children) and lead <= max(1024, total_threads * 2))
+    result_util = result_size / result_max if result_max else 0.0
+    if result_util >= .8 or writers >= max(2, total_threads // 10):
+        bottleneck = 'result_writer_backpressure'
+    elif devices >= max(2, apple):
+        bottleneck = 'device_registration'
+    elif headers >= max(2, apple):
+        bottleneck = 'public_header'
+    elif retries >= max(2, apple):
+        bottleneck = 'retry_backoff'
+    elif scan_caught and scheduler['ready'] == 0:
+        bottleneck = 'source_scan_supply'
+    elif apple and int(payload.get('p90') or 0) >= 10000:
+        bottleneck = 'apple_latency'
+    elif children and producer_done == len(children) and remaining:
+        bottleneck = 'tail_drain'
+    else:
+        bottleneck = 'balanced'
+    reasons = []
+    if scan_caught: reasons.append('discovered_total_is_close_to_done')
+    if scheduler['ready'] == 0 and producer_done < len(children): reasons.append('ready_queue_empty_before_scan_finished')
+    if devices: reasons.append(f'device_threads={devices}')
+    if headers: reasons.append(f'header_threads={headers}')
+    if retries: reasons.append(f'retry_threads={retries}')
+    if result_util >= .8: reasons.append(f'result_queue_utilization={result_util:.2f}')
+    diagnostic = {
+        'at': time.strftime('%Y-%m-%dT%H:%M:%S'), 'elapsed': elapsed,
+        'total': total, 'done': done, 'remaining': remaining,
+        'discovered_valid': discovered, 'undiscovered': max(0, total - discovered),
+        'discovery_lead': lead, 'scan_caught_by_validation': scan_caught,
+        'window_seconds': round(seconds, 3),
+        'validation_rows_s': round(verify_window, 2),
+        'scan_rows_s': round(scan_window, 2), 'scan_mib_s': round(byte_window, 2),
+        'cumulative_rows_s': payload.get('rate'), 'cpu_cores': payload.get('cpu_cores'),
+        'p50_ms': payload.get('p50'), 'p90_ms': payload.get('p90'),
+        'scheduler': scheduler,
+        'source': {'scanned_bytes': source_offset, 'planned_bytes': source_size,
+                   'producer_done': producer_done, 'processes_reporting': len(children)},
+        'result_queue': {'size': result_size, 'max': result_max,
+                         'utilization': round(result_util, 3)},
+        'worker_stages': stages,
+        'devices': {'ready': payload.get('device_ready'), 'in_use': payload.get('device_in_use'),
+                    'registering': payload.get('device_registering'),
+                    'register_errors': payload.get('register_errors')},
+        'retries': {'completed_rows_retried': payload.get('retried'),
+                    'waiting': payload.get('retry_waiting'), 'by_reason': payload.get('by_retry') or {}},
+        'bottleneck': bottleneck, 'reasons': reasons,
+    }
+    state = {'at': now, 'done': done, 'discovered': discovered, 'source_offset': source_offset}
+    return diagnostic, state
+
+
+def append_diagnostic_log(path, diagnostic):
+    """Append one bounded JSONL frame; rotate once at 64 MiB."""
+    path = os.path.realpath(path); os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    try:
+        if os.path.getsize(path) >= DIAGNOSTIC_LOG_MAX_BYTES:
+            os.replace(path, path + '.1')
+    except FileNotFoundError:
+        pass
+    with open(path, 'a', encoding='utf-8') as handle:
+        handle.write(json.dumps(diagnostic, ensure_ascii=False, separators=(',', ':')) + '\n')
+
+
 def main():
     ap = argparse.ArgumentParser(description='多进程 GSA 校验（4 核机器用 4 进程吃满）')
     ap.add_argument('--accounts', default='/Users/xxx/Downloads/2026-11-23_全部结果.txt')
@@ -536,8 +673,12 @@ def main():
                     help='新范围路径的节点总并发；0=保持旧的每进程语义')
     ap.add_argument('--limit', type=int, default=0, help='总条数，0=全部')
     ap.add_argument('--offset', type=int, default=0)
+    ap.add_argument('--start-line', type=int, default=1, dest='start_line',
+                    help='1-based physical line; reads from this line to EOF')
     ap.add_argument('--result-prefix', default='', dest='result_prefix',
                     help='Per-process JSONL prefix for this task')
+    ap.add_argument('--pause-file', default='', dest='pause_file',
+                    help='存在时让子进程停止领取新账号并安全退出')
     ap.add_argument('--source-index', default='', dest='source_index',
                     help='Published source metadata; avoids a second full count scan')
     ap.add_argument('--byte-stream', action='store_true', dest='byte_stream',
@@ -553,7 +694,7 @@ def main():
     ap.add_argument('--cleanup-success', action='store_true', dest='cleanup_success',
                     help='子进程全部退出后原子清理成功邮箱的其他文本行')
     ap.add_argument('--slot-base', type=int, default=0, dest='slot_base')
-    ap.add_argument('--device-root', default='./data/devices-simple', dest='device_root')
+    ap.add_argument('--device-root', default='./data/devices-macos14-4-1-macosx', dest='device_root')
     ap.add_argument('--per-ip', type=int, default=1, dest='per_ip',
                     help='一条 IP 跑多少条账号（1=每个任务换新 IP，走 IP 池 rotate）')
     ap.add_argument('--otp-reuse', type=int, default=15, dest='otp_reuse',
@@ -600,10 +741,12 @@ def main():
     if args.byte_stream:
         total_concurrency = int(args.total_concurrency or
                                 (args.processes * args.threads))
+        start_byte = line_start_offset(args.accounts, max(1, args.start_line))
         plan = (prefix_plan(args.accounts, total_concurrency)
                 if args.limit else
                 plan_byte_shards(args.accounts, processes=args.processes,
-                                 total_concurrency=total_concurrency))
+                                 total_concurrency=total_concurrency,
+                                 range_start=start_byte))
         plan_path = (args.byte_plan or
                      (str(args.result_prefix or os.path.join(DATA, 'mp'))
                       + '.byte-plan.json'))
@@ -662,7 +805,7 @@ def main():
     if not jobs:
         raise SystemExit(f'没有可处理的账号：文件 {args.accounts} 在 offset={args.offset} '
                          f'之后没有记录（共 {total} 条）')
-    expected_total = (int(args.limit or 0) if args.byte_stream else
+    expected_total = (total if args.byte_stream else
                       sum(job['limit'] for job in jobs))
     procs = spawn(args, jobs)
 
@@ -684,25 +827,60 @@ def main():
     signal.signal(signal.SIGINT, handler)
     signal.signal(signal.SIGTERM, handler)
 
+    diagnostic_path = os.path.splitext(LIVE)[0] + '-diagnostics.jsonl'
+    diagnostic_previous = None
+    diagnostic_active = False
+    diagnostic_started = False
+
     try:
         while not stop:
             alive = [job for job in procs if job['proc'].poll() is None]
             payload = merge(procs, started, expected_total, wall_started)
+            diagnostic_enabled = diagnostic_capture_enabled()
+            if diagnostic_enabled:
+                if not diagnostic_active:
+                    diagnostic_previous = None
+                    if not diagnostic_started:
+                        try:
+                            with open(diagnostic_path, 'w', encoding='utf-8'):
+                                pass
+                        except OSError:
+                            pass
+                        diagnostic_started = True
+                diagnostic, diagnostic_previous = build_diagnostic_snapshot(
+                    procs, payload, diagnostic_previous)
+                diagnostic.update(enabled=True,
+                                  log='data/live-diagnostics.jsonl')
+                payload['diagnostic'] = diagnostic
+                try:
+                    append_diagnostic_log(diagnostic_path, diagnostic)
+                except OSError:
+                    pass
+            else:
+                diagnostic_previous = None
+                payload['diagnostic'] = {
+                    'enabled': False, 'bottleneck': 'disabled',
+                    'log': 'data/live-diagnostics.jsonl'}
+            diagnostic_active = diagnostic_enabled
             publish_live(payload)
             if not alive:
                 # 不能只看"进程都退了"就标完成，还要 done == total
                 complete = bool(payload.get('finished')) and \
                     payload['done'] == payload['total']
                 payload['finished'] = complete
-                payload['status'] = 'complete' if complete else 'incomplete'
+                paused = any(item.get('stop_reason') == 'paused'
+                             for item in payload.get('child_stops') or [])
+                payload['status'] = ('complete' if complete else
+                                     'paused' if paused else 'incomplete')
                 payload.update(terminal_outcome(
                     complete, procs, termination_signal,
                     payload.get('child_stops')))
                 payload['incomplete'] = max(0, payload['total'] - payload['done'])
                 payload['startup'] = dict(
                     payload.get('startup') or {},
-                    phase='complete' if complete else 'stopped',
-                    message='任务已完成' if complete else '任务未完整完成')
+                    phase='complete' if complete else 'paused' if paused else 'stopped',
+                    message=('任务已完成' if complete else
+                             '任务已安全暂停，可继续运行' if paused else '任务未完整完成'))
                 publish_live(payload, final=True)
                 break
             print(f'  {payload["done"]:>6}/{payload["total"]:<6} '
@@ -711,6 +889,16 @@ def main():
                   f'活跃进程 {len(alive)}/{len(procs)}')
             time.sleep(5)
     finally:
+        if diagnostic_started:
+            try:
+                atomic_json_replace(DIAGNOSTIC_RESULT, {
+                    'ready_at': time.time(), 'log': 'data/live-diagnostics.jsonl'})
+            except OSError:
+                pass
+        try:
+            os.remove(DIAGNOSTIC_FLAG)
+        except FileNotFoundError:
+            pass
         # The web controller gives this parent eight seconds to stop.  Waiting
         # five seconds *per child* could exceed that window, after which the
         # parent was killed and later children became PPID-1 orphans.  Use one
@@ -738,14 +926,18 @@ def main():
     complete = bool(payload.get('finished')) and \
         payload['done'] == payload['total']
     payload['finished'] = complete
-    payload['status'] = 'complete' if complete else 'incomplete'
+    paused = any(item.get('stop_reason') == 'paused'
+                 for item in payload.get('child_stops') or [])
+    payload['status'] = ('complete' if complete else
+                         'paused' if paused else 'incomplete')
     payload.update(terminal_outcome(
         complete, procs, termination_signal, payload.get('child_stops')))
     payload['incomplete'] = max(0, payload['total'] - payload['done'])
     payload['startup'] = dict(
         payload.get('startup') or {},
-        phase='complete' if complete else 'stopped',
-        message='任务已完成' if complete else '任务未完整完成')
+        phase='complete' if complete else 'paused' if paused else 'stopped',
+        message=('任务已完成' if complete else
+                 '任务已安全暂停，可继续运行' if paused else '任务未完整完成'))
     if args.cleanup_success and args.success_registry:
         try:
             payload['successful_cleanup'] = compact_successful_accounts(

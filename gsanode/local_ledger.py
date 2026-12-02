@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import threading
@@ -11,6 +12,20 @@ from typing import Iterable, Iterator
 
 LOCAL_RESULT_VERSION = 1
 CHECKPOINT_VERSION = 1
+# Shared by the cards, read-only pages, searches and export filters.
+OTHER_RESULT_STATUSES = ('undetermined', 'error', 'need_mac')
+OTHER_STATUS_SQL = 'status IN (' + ','.join('?' for _ in OTHER_RESULT_STATUSES) + ')'
+_EXACT_EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+$')
+
+
+def email_query_sql(query):
+    """Use an indexable equality for complete emails; fragments stay fuzzy."""
+    value = str(query or '').strip()
+    if not value:
+        return '', [], False
+    if _EXACT_EMAIL_RE.fullmatch(value):
+        return 'email=? COLLATE NOCASE', [value], True
+    return 'email LIKE ? COLLATE NOCASE', ['%' + value + '%'], False
 
 
 class LedgerIdentityError(RuntimeError):
@@ -34,7 +49,8 @@ class LocalResultLedger:
         self.row_count = int(row_count)
         self.row_stop = self.row_start + self.row_count
         self._lock = threading.Lock()
-        self._db = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
+        self._db = sqlite3.connect(self.path, timeout=60, check_same_thread=False)
+        self._db.execute('PRAGMA busy_timeout=60000')
         self._db.execute('PRAGMA journal_mode=WAL')
         self._db.execute('PRAGMA synchronous=FULL')
         self._db.execute('PRAGMA temp_store=FILE')
@@ -74,6 +90,8 @@ class LocalResultLedger:
             ON results(status, row_id DESC);
           CREATE INDEX IF NOT EXISTS results_email
             ON results(email);
+          CREATE INDEX IF NOT EXISTS results_email_nocase
+            ON results(email COLLATE NOCASE);
         ''')
         expected = {
             'local_result_version': str(LOCAL_RESULT_VERSION),
@@ -189,12 +207,13 @@ class LocalResultLedger:
         clauses = []
         params = []
         if status == 'other':
-            clauses.append("status IN ('undetermined','error','need_mac')")
+            clauses.append(OTHER_STATUS_SQL)
+            params.extend(OTHER_RESULT_STATUSES)
         elif status not in ('', 'all'):
             clauses.append('status=?'); params.append(status)
         if query:
-            clauses.append('LOWER(email) LIKE ?')
-            params.append('%' + str(query).casefold() + '%')
+            email_sql, email_params, _ = email_query_sql(query)
+            clauses.append(email_sql); params.extend(email_params)
         where = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
         with self._lock:
             total = int(self._db.execute(
@@ -212,7 +231,8 @@ class LocalResultLedger:
         clauses = ''
         params = ()
         if status == 'other':
-            clauses = " WHERE status IN ('undetermined','error','need_mac')"
+            clauses = ' WHERE ' + OTHER_STATUS_SQL
+            params = OTHER_RESULT_STATUSES
         elif status not in ('', 'all'):
             clauses = ' WHERE status=?'; params = (status,)
         cursor = self._db.execute(
@@ -356,8 +376,10 @@ class ByteResultLedger:
             raise ValueError('prefix must have one source-order logical owner')
 
     def _connect(self):
-        self._db = sqlite3.connect(self.path, timeout=1, check_same_thread=False)
-        mode = self._db.execute('PRAGMA journal_mode=WAL').fetchone()[0]
+        self._db = sqlite3.connect(self.path, timeout=60, check_same_thread=False)
+        self._db.execute('PRAGMA busy_timeout=60000')
+        current = str(self._db.execute('PRAGMA journal_mode').fetchone()[0]).lower()
+        mode = current if current == 'wal' else self._db.execute('PRAGMA journal_mode=WAL').fetchone()[0]
         sync = 2 if self._manifest['durability'] == 'power_loss' else 1
         self._db.execute(f'PRAGMA synchronous={sync}')
         self._db.execute('PRAGMA temp_store=FILE')
@@ -375,6 +397,8 @@ class ByteResultLedger:
             payload TEXT, json_start INTEGER, json_length INTEGER, json_sha TEXT
           );
           CREATE INDEX byte_terminal_status ON byte_terminal(status,line_start);
+          CREATE INDEX byte_terminal_email
+            ON byte_terminal(email COLLATE NOCASE,kind,line_start DESC);
           CREATE INDEX byte_terminal_location ON byte_terminal(json_start) WHERE json_start IS NOT NULL;
           CREATE TABLE byte_commits(
             seq INTEGER PRIMARY KEY, commit_id TEXT UNIQUE NOT NULL,
@@ -736,12 +760,13 @@ class ByteResultLedger:
         status, query = str(status or 'all'), str(query or '').strip()
         where, params = ["kind='valid'"], []
         if status == 'other':
-            where.append('status IN (?,?,?)')
-            params.extend(('undetermined', 'error', 'need_mac'))
+            where.append(OTHER_STATUS_SQL)
+            params.extend(OTHER_RESULT_STATUSES)
         elif status != 'all':
             where.append('status=?'); params.append(status)
         if query:
-            where.append('email LIKE ?'); params.append('%' + query + '%')
+            email_sql, email_params, _ = email_query_sql(query)
+            where.append(email_sql); params.extend(email_params)
         clause = ' AND '.join(where)
         with self._mutex:
             total = self._db.execute(
@@ -771,12 +796,13 @@ class ByteResultLedger:
         status, query = str(status or 'all'), str(query or '').strip()
         where, params = ["kind='valid'"], []
         if status == 'other':
-            where.append('status IN (?,?,?)')
-            params.extend(('undetermined', 'error', 'need_mac'))
+            where.append(OTHER_STATUS_SQL)
+            params.extend(OTHER_RESULT_STATUSES)
         elif status != 'all':
             where.append('status=?'); params.append(status)
         if query:
-            where.append('email LIKE ?'); params.append('%' + query + '%')
+            email_sql, email_params, _ = email_query_sql(query)
+            where.append(email_sql); params.extend(email_params)
         clause = ' AND '.join(where)
         db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro',
                              uri=True, timeout=1)
@@ -811,8 +837,8 @@ class ByteResultLedger:
             elif status == 'other':
                 cursor = reader.execute(
                     "SELECT payload FROM byte_terminal WHERE kind='valid' "
-                    "AND status IN (?,?,?) ORDER BY line_start",
-                    ('undetermined', 'error', 'need_mac'))
+                    "AND " + OTHER_STATUS_SQL + " ORDER BY line_start",
+                    OTHER_RESULT_STATUSES)
             else:
                 cursor = reader.execute(
                     "SELECT payload FROM byte_terminal WHERE kind='valid' AND status=? "
@@ -837,8 +863,8 @@ class ByteResultLedger:
             elif status == 'other':
                 cursor = reader.execute(
                     "SELECT payload FROM byte_terminal WHERE kind='valid' "
-                    "AND status IN (?,?,?) ORDER BY line_start",
-                    ('undetermined', 'error', 'need_mac'))
+                    "AND " + OTHER_STATUS_SQL + " ORDER BY line_start",
+                    OTHER_RESULT_STATUSES)
             else:
                 cursor = reader.execute(
                     "SELECT payload FROM byte_terminal WHERE kind='valid' AND status=? "

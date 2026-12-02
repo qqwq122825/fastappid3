@@ -145,23 +145,65 @@ class ByteShardPlan:
         return plan
 
 
+def line_start_offset(path: str | os.PathLike[str], line_number: int,
+                      *, chunk_bytes: int = 4 * 1024 * 1024) -> int:
+    """Return the byte offset of a 1-based physical line without scanning EOF."""
+    target = max(1, int(line_number)) - 1
+    if target == 0:
+        return 0
+    separators = 0
+    position = 0
+    carry = b""
+    with open(path, "rb") as handle:
+        _detect_encoding(handle)
+        while True:
+            chunk = handle.read(max(1024, int(chunk_bytes)))
+            eof = not chunk
+            data = carry + chunk
+            base = position - len(carry)
+            index = 0
+            limit = len(data)
+            while index < limit:
+                value = data[index]
+                if value == 13:
+                    if index + 1 >= limit and not eof:
+                        break
+                    end = index + (2 if index + 1 < limit and data[index + 1] == 10 else 1)
+                    separators += 1
+                    if separators == target:
+                        return base + end
+                    index = end
+                    continue
+                if value == 10:
+                    separators += 1
+                    if separators == target:
+                        return base + index + 1
+                index += 1
+            if eof:
+                return os.path.getsize(path)
+            carry = data[index:] if index < limit else b""
+            position += len(chunk)
+
+
 def plan_byte_shards(path: str | os.PathLike[str], *, processes: int,
-                     total_concurrency: int) -> ByteShardPlan:
+                     total_concurrency: int, range_start: int = 0) -> ByteShardPlan:
     """Create exact half-open byte ranges and an exact thread allocation."""
     source = SourceIdentity.capture(path)
     requested = int(processes)
     concurrency = int(total_concurrency)
     if requested < 1 or concurrency < 1:
         raise ValueError("processes and total_concurrency must be >= 1")
-    if source.size == 0:
+    start = max(0, min(source.size, int(range_start)))
+    available = source.size - start
+    if available == 0:
         count = 0
     else:
-        count = min(requested, concurrency, source.size)
+        count = min(requested, concurrency, available)
     q, r = divmod(concurrency, count) if count else (0, 0)
     shards = tuple(ByteShard(
         shard_id=i,
-        range_start=source.size * i // count,
-        range_end=source.size * (i + 1) // count,
+        range_start=start + available * i // count,
+        range_end=start + available * (i + 1) // count,
         threads=q + (1 if i < r else 0),
     ) for i in range(count))
     return ByteShardPlan(source, concurrency, shards)

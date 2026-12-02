@@ -70,10 +70,11 @@ class WindowsRuntimeTests(unittest.TestCase):
         setup = (root / 'setup-windows.bat').read_text('utf-8')
         self.assertIn('--host 0.0.0.0 --port 8777', server)
         self.assertIn('set /p "GSA_PASSWORD=', server)
-        self.assertLess(setup.index('if exist ".venv\\Scripts\\python.exe"'),
-                        setup.index('where py'))
-        self.assertIn('Embedded Windows runtime ready', setup)
-        self.assertIn('Python 3.15 x64', (root / 'WINDOWS.md').read_text('utf-8'))
+        self.assertIn('if not exist ".venv\\Scripts\\python.exe"', setup)
+        self.assertIn('verification\\verify_release.py', setup)
+        self.assertNotIn('pip install', setup)
+        self.assertNotIn('where py', setup)
+        self.assertIn('CPython 3.13.17', (root / 'WINDOWS.md').read_text('utf-8'))
 
 
 if __name__ == '__main__':

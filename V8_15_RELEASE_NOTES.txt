@@ -1,0 +1,20 @@
+V8.15 - compact repeated credential export
+
+- Normal server/task startup does not run duplicate validation.
+- Adds 运行账号文件重复查询.bat and ASCII launcher query-duplicate-accounts.bat.
+- Accepts a typed TXT path or a TXT dragged onto the BAT icon.
+- Duplicate identity is the complete normalized account plus case-sensitive password.
+- Each repeated credential is exported once as: account----password *COUNT.
+- Different passwords on the same account are separate; the same password on different accounts is separate.
+- No occurrence-level CSV and no password-type report are generated.
+- Scanning and compact export show live percent, GiB, row count, MiB/s and ETA.
+- Credentials are partitioned into 64 temporary disk buckets and one bucket is counted at a time, preventing late-scan RAM growth.
+- Temporary files are removed automatically.
+- ASCII-only CRLF launchers and full-extraction guards avoid CMD code-page and ZIP-preview failures.
+
+512 MiB line-safe slicer:
+- Adds split-account-file-512mb.bat and 运行512MB切片.bat.
+- Prompts for slice MiB; blank input defaults to 512 MiB.
+- Never splits one account record across files.
+- Every part is a searchable UTF-8-BOM TXT and never exceeds the chosen size.
+- Shows percent, GiB, rows, part count, MiB/s and ETA, then verifies line counts, payload bytes and part sizes.

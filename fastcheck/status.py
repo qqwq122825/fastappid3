@@ -112,6 +112,8 @@ def result_bucket(result):
     if status == 'not_active':
         return 'not_active'
     if status == 'need_2fa':
+        # secondaryAuth is only a GSA intermediate result. It must complete
+        # the independent Web verification before it can become valid.
         return 'need_2fa'
     if status == 'valid' or (status == 'needs_setup' and result.get('password_verified') is True):
         return 'valid'

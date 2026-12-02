@@ -7,6 +7,7 @@ Account selection and analysis remain in ``web.py``.
 from __future__ import annotations
 
 import codecs
+import hashlib
 import json
 import os
 import re
@@ -32,6 +33,145 @@ class UploadError(Exception):
     """A user-facing upload failure."""
 
 
+_LINE_BREAKS = re.compile(r'\r\n|\r|\n')
+MAX_COUNT_LINE_BYTES = 64 * 1024
+
+
+class UploadLineCounter:
+    """Constant-size resumable state: no account/password lines are retained."""
+
+    def __init__(self, state=None):
+        state = dict(state or {})
+        self.state = dict(physical_lines=0, accounts=0, empty_lines=0,
+                          format_errors=0, oversized_lines=0, bytes_counted=0,
+                          complete=False, has_content=False, pending_cr=False,
+                          line_bytes=0, nonempty=False, account=False,
+                          password=False, separator=False, dashes=0)
+        self.state.update(state)
+        self.decoder = codecs.getincrementaldecoder('utf-8-sig')('strict')
+        if 'decoder_flag' in state:
+            self.decoder.setstate((bytes.fromhex(state.get('decoder_buffer', '')),
+                                   int(state['decoder_flag'])))
+
+    def snapshot(self):
+        value = dict(self.state)
+        buffer, flag = self.decoder.getstate()
+        value.update(decoder_buffer=buffer.hex(), decoder_flag=flag)
+        return value
+
+    def public(self):
+        keys = ('physical_lines', 'accounts', 'empty_lines', 'format_errors',
+                'oversized_lines', 'bytes_counted', 'complete')
+        return dict({k: self.state[k] for k in keys}, available=True)
+
+    def _fragment(self, text):
+        if not text:
+            return
+        s = self.state
+        s['line_bytes'] += len(text.encode('utf-8'))
+        nonempty = bool(text.strip())
+        s['nonempty'] |= nonempty
+        s['has_content'] |= nonempty
+        if s['separator']:
+            s['password'] |= nonempty
+            return
+        probe = '-' * s['dashes'] + text
+        account, separator, password = probe.partition('----')
+        if separator:
+            s['account'] |= bool(account.strip())
+            s['separator'], s['password'], s['dashes'] = True, bool(password.strip()), 0
+        else:
+            trailing = min(3, len(probe) - len(probe.rstrip('-')))
+            s['account'] |= bool((probe[:-trailing] if trailing else probe).strip())
+            s['dashes'] = trailing
+
+    def _end_line(self, text=''):
+        s = self.state
+        s['physical_lines'] += 1
+        if not s['line_bytes']:
+            # Fast path: the whole physical line is in this bounded read.
+            stripped = text.strip()
+            s['has_content'] |= bool(stripped)
+            oversized = (len(text) > MAX_COUNT_LINE_BYTES // 4 and
+                         len(text.encode('utf-8')) > MAX_COUNT_LINE_BYTES)
+            account, separator, password = stripped.partition('----')
+            nonempty = bool(stripped)
+            valid = bool(separator and account.strip() and password.strip())
+        else:
+            self._fragment(text)
+            nonempty = s['nonempty']
+            oversized = s['line_bytes'] > MAX_COUNT_LINE_BYTES
+            valid = s['separator'] and s['account'] and s['password']
+        if oversized:
+            s['oversized_lines'] += 1
+            s['format_errors'] += 1
+        elif not nonempty:
+            s['empty_lines'] += 1
+        elif valid:
+            s['accounts'] += 1
+        else:
+            s['format_errors'] += 1
+        s.update(line_bytes=0, nonempty=False, account=False, password=False,
+                 separator=False, dashes=0)
+
+    def feed(self, raw, final=False):
+        s = self.state
+        if s['complete']:
+            if raw:
+                raise ValueError('counter already finalized')
+            return
+        text = self.decoder.decode(raw, final=final)
+        s['bytes_counted'] += len(raw)
+        if text:
+            if s['pending_cr'] and text.startswith('\n'):
+                text = text[1:]
+            s['pending_cr'] = False
+            start = 0
+            for match in _LINE_BREAKS.finditer(text):
+                self._end_line(text[start:match.start()])
+                start = match.end()
+                s['pending_cr'] = match.group() == '\r' and start == len(text)
+            self._fragment(text[start:])
+        if final:
+            if s['line_bytes']:
+                self._end_line()
+            s['complete'] = True
+
+
+def _counts_path(path):
+    real = os.path.realpath(path)
+    key = hashlib.sha256(os.path.basename(real).encode('utf-8')).hexdigest()
+    return os.path.join(os.path.dirname(real), '.upload-counts', key + '.json')
+
+
+def store_source_counts(path, counts):
+    stat = os.stat(path)
+    record = dict(path=os.path.realpath(path), size=stat.st_size,
+                  mtime_ns=stat.st_mtime_ns, counts=dict(counts))
+    target = _counts_path(path)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    temporary = target + '.tmp'
+    with open(temporary, 'w', encoding='utf-8') as handle:
+        json.dump(record, handle, separators=(',', ':'))
+    os.replace(temporary, target)
+
+
+def source_counts(path):
+    """Read only the tiny identity-bound sidecar; never scan an account file."""
+    try:
+        stat = os.stat(path)
+        with open(_counts_path(path), encoding='utf-8') as handle:
+            record = json.load(handle)
+        if (record['path'], record['size'], record['mtime_ns']) == (
+                os.path.realpath(path), stat.st_size, stat.st_mtime_ns):
+            counts = record['counts']
+            if counts.get('complete') and counts.get('available'):
+                return counts
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
 def safe_filename(name: str) -> str:
     """Return a flat, portable filename for an untrusted browser name."""
     name = os.path.basename(str(name or 'accounts.txt'))
@@ -53,7 +193,7 @@ def save_text(upload_dir: str, name: str, content: str) -> str:
 
 
 def stream_text(reader, upload_dir: str, name: str, length: int,
-                chunk_size: int = UPLOAD_CHUNK_BYTES, progress=None) -> str:
+                chunk_size: int = UPLOAD_CHUNK_BYTES, progress=None, counter=None) -> str:
     """Stream a UTF-8/UTF-8-BOM upload to disk and atomically publish it."""
     length = int(length)
     chunk_size = max(1, int(chunk_size))
@@ -78,16 +218,22 @@ def stream_text(reader, upload_dir: str, name: str, length: int,
                 if not chunk:
                     raise UploadError(f'上传中断：还差 {remaining} 字节，请重试')
                 remaining -= len(chunk)
+                if counter is not None:
+                    counter.feed(chunk)
                 text = decoder.decode(chunk, final=False)
                 if not has_content and text.strip():
                     has_content = True
                 handle.write(text)
                 if progress:
                     progress(length - remaining, length)
+            if counter is not None:
+                counter.feed(b'', final=True)
             tail = decoder.decode(b'', final=True)
             if not has_content and tail.strip():
                 has_content = True
             handle.write(tail)
+            if progress:
+                progress(length, length)
         if not has_content:
             raise UploadError('文件内容为空')
         os.replace(temporary, final_path)
@@ -153,7 +299,7 @@ def _write_metadata(upload_dir, meta):
 def _public_metadata(meta):
     fields = ('id', 'name', 'kind', 'size', 'received', 'phase', 'processed',
               'process_total', 'message', 'error', 'result', 'created_at',
-              'updated_at', 'stage_reads')
+              'updated_at', 'stage_reads', 'line_counts')
     return {key: meta.get(key) for key in fields if key in meta}
 
 
@@ -255,12 +401,15 @@ def append_session(reader, upload_dir, upload_id, offset, length,
                         raise UploadError(f'分片上传中断：还差 {remaining} 字节')
                     handle.write(chunk)
                     remaining -= len(chunk)
+                handle.truncate(offset + length)
                 handle.flush()
                 # Metadata must never advertise bytes that are still only in
                 # the process cache: one fsync per 64MB part keeps resume
                 # offsets valid after a service or machine restart.
                 os.fsync(handle.fileno())
         except OSError as exc:
+            with open(path, 'r+b') as handle:
+                handle.truncate(offset)
             raise UploadError(str(exc)) from exc
         meta['received'] = offset + length
         meta['processed'] = meta['received']
@@ -331,7 +480,7 @@ def _zip_member(archive):
     return item
 
 
-def _validate_text_file(path, progress=None, chunk_size=UPLOAD_CHUNK_BYTES):
+def _validate_text_file(path, progress=None, chunk_size=UPLOAD_CHUNK_BYTES, counter=None):
     """Validate a disk file as non-empty UTF-8 without making another copy."""
     size = os.path.getsize(path)
     decoder = codecs.getincrementaldecoder('utf-8-sig')('strict')
@@ -346,11 +495,15 @@ def _validate_text_file(path, progress=None, chunk_size=UPLOAD_CHUNK_BYTES):
                 if not chunk:
                     break
                 done += len(chunk)
+                if counter is not None:
+                    counter.feed(chunk)
                 text = decoder.decode(chunk, final=False)
                 if not has_content and text.strip():
                     has_content = True
                 if progress:
                     progress(done, size)
+            if counter is not None:
+                counter.feed(b'', final=True)
             tail = decoder.decode(b'', final=True)
             if not has_content and tail.strip():
                 has_content = True
@@ -361,6 +514,37 @@ def _validate_text_file(path, progress=None, chunk_size=UPLOAD_CHUNK_BYTES):
     return has_bom
 
 
+def count_text_source(path, progress=None, chunk_size=UPLOAD_CHUNK_BYTES):
+    """Count one UTF-8 TXT in a single bounded-memory pass and cache totals."""
+    cached = source_counts(path)
+    if cached:
+        if progress:
+            size = os.path.getsize(path)
+            progress(size, size)
+        return cached
+    size = os.path.getsize(path)
+    counter = UploadLineCounter()
+    done = 0
+    try:
+        with open(path, 'rb') as source:
+            while True:
+                chunk = source.read(max(1, int(chunk_size)))
+                if not chunk:
+                    break
+                counter.feed(chunk)
+                done += len(chunk)
+                if progress:
+                    progress(done, size)
+        counter.feed(b'', final=True)
+    except UnicodeDecodeError as exc:
+        raise UploadError('文件不是 UTF-8 文本，请转换编码后重试') from exc
+    if not counter.state.get('has_content'):
+        raise UploadError('文件内容为空')
+    counts = counter.public()
+    store_source_counts(path, counts)
+    return counts
+
+
 def finalize_session(upload_dir, upload_id):
     """Validate TXT or safely stream one TXT member out of a ZIP archive."""
     upload_id = _validate_session_id(upload_id)
@@ -368,6 +552,7 @@ def finalize_session(upload_dir, upload_id):
     if meta.get('phase') not in ('queued', 'validating', 'extracting'):
         raise UploadError('上传会话尚未进入处理队列')
     payload = _payload_path(upload_dir, upload_id)
+    counter = None
 
     def progress(done, total):
         # Persist at roughly 64MB intervals; callers may poll once per second.
@@ -404,6 +589,8 @@ def finalize_session(upload_dir, upload_id):
             meta.update(phase='validating', message='正在校验 TXT', processed=0,
                         process_total=meta['size'])
             _write_metadata(upload_dir, meta)
+            if os.path.getsize(payload) != int(meta['size']):
+                raise UploadError('上传文件大小与会话不符，请重新上传')
             has_bom = _validate_text_file(payload, progress=progress)
             if has_bom:
                 free = shutil.disk_usage(upload_dir).free

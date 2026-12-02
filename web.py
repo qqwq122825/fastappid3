@@ -29,9 +29,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from upload_store import (MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_PART_BYTES,
                           UploadError, append_session, claim_finalize,
                           create_session, finalize_session, save_text,
-                          session_record, session_status, stream_text,
+                          session_record, session_status, source_counts, stream_text,
                           update_session)
 from gsanode import PreparationService, TaskRunner, TaskSpec
+from gsanode.local_ledger import (OTHER_RESULT_STATUSES, OTHER_STATUS_SQL,
+                                  email_query_sql)
 from platform_runtime import (IS_WINDOWS, atomic_json_replace,
                               stop_windows_process_tree,
                               task_popen_kwargs, utf8_child_environment,
@@ -42,15 +44,21 @@ from successful_accounts import compact_successful_accounts
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIVE = os.path.join(HERE, 'data', 'live.json')
+DIAGNOSTIC_FLAG = os.path.join(HERE, 'data', 'diagnostic.enabled')
+DEBUG_FLAG = os.path.join(HERE, 'data', 'debug.enabled')
+DIAGNOSTIC_LOG = os.path.join(HERE, 'data', 'live-diagnostics.jsonl')
+DIAGNOSTIC_RESULT = os.path.join(HERE, 'data', 'diagnostic-result.json')
+DIAGNOSTIC_DURATION_SECONDS = 60
 UPLOAD_DIR = os.path.join(HERE, 'data', 'uploads')
 DEFAULT_ACCOUNTS = os.path.join(HERE, 'data', 'accounts.txt')
 ACCOUNT_STATE = os.path.join(HERE, 'data', 'current-accounts.json')
 SOURCE_INDEX_DIR = os.path.join(HERE, 'data', 'source-indexes')
 TASK_STATE = os.path.join(HERE, 'data', 'task-process.json')
 TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
-DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-simple')
+TASK_RUNS_DIR = os.path.join(HERE, 'data', 'tasks')
+DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-macos14-4-1-macosx')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.11.30.4'
+APP_VERSION = '2026.12.02.8.19'
 LOCAL_FILE_ACCESS = os.environ.get('GSA_LOCAL_FILE_ACCESS', '').strip().lower() in (
     '1', 'true', 'yes', 'on')
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
@@ -443,10 +451,10 @@ def _persistent_account_path(path):
 
 
 def _use_byte_stream(path):
-    """Direct local files and large cached uploads bypass full preparation."""
+    """Route every new TXT task through the durable resumable byte ledger."""
     if not path or not os.path.isfile(path):
         return False
-    if _account_file_id(path) == '__local__':
+    if os.path.splitext(str(path))[1].lower() == '.txt':
         return True
     try:
         return os.path.getsize(path) >= BYTE_STREAM_THRESHOLD_BYTES
@@ -456,12 +464,13 @@ def _use_byte_stream(path):
 
 def _byte_stream_info(path):
     stat = os.stat(path)
-    return {
+    info = {
         'path': os.path.realpath(path), 'name': os.path.basename(path),
         'size': int(stat.st_size), 'total': 0, 'valid_total': 0,
         'format_error': 0, 'source_state': 'ready', 'byte_stream': True,
-        'summary': '字节分片流式读取；开始后边读取边校验',
+        'summary': '任务开始后约 1 万条有界窗口边读取边校验；总数随读取发现',
     }
+    return info
 
 
 def _remember_accounts(path):
@@ -800,6 +809,73 @@ def is_running():
     return _active_task_record() is not None
 
 
+def set_debug_mode(enabled):
+    """Toggle full per-result durable detail independently of diagnostics."""
+    os.makedirs(os.path.dirname(DEBUG_FLAG), exist_ok=True)
+    if bool(enabled):
+        temp = DEBUG_FLAG + '.tmp'
+        with open(temp, 'w', encoding='utf-8') as handle:
+            json.dump({'enabled': True, 'enabled_at': time.time()}, handle)
+        os.replace(temp, DEBUG_FLAG)
+    else:
+        try:
+            os.remove(DEBUG_FLAG)
+        except FileNotFoundError:
+            pass
+    return {'debug_mode': os.path.isfile(DEBUG_FLAG)}
+
+
+def diagnostic_capture_state():
+    """Return capture/countdown/download state without exposing credentials."""
+    running = is_running(); request = {}
+    try:
+        with open(DIAGNOSTIC_FLAG, encoding='utf-8') as handle:
+            request = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        pass
+    deadline = float(request.get('deadline') or 0)
+    enabled = running and os.path.isfile(DIAGNOSTIC_FLAG)
+    try:
+        size = os.path.getsize(DIAGNOSTIC_LOG)
+        updated_at = os.path.getmtime(DIAGNOSTIC_LOG)
+    except OSError:
+        size = 0; updated_at = None
+    ready = os.path.isfile(DIAGNOSTIC_RESULT) and size > 0
+    return {
+        'enabled': enabled, 'running': running, 'ready': ready,
+        'duration_seconds': DIAGNOSTIC_DURATION_SECONDS,
+        'remaining_seconds': max(0, int(deadline - time.time() + .999)) if enabled else 0,
+        'log': 'data/live-diagnostics.jsonl',
+        'bytes': size, 'updated_at': updated_at,
+    }
+
+
+def set_diagnostic_capture(enabled, require_running=True):
+    """Atomically toggle the parent sampler; disabled is the safe default."""
+    enabled = bool(enabled)
+    if enabled and require_running and not is_running():
+        return {'error': '请先开始验证任务，出现卡顿时再开始诊断',
+                **diagnostic_capture_state()}
+    os.makedirs(os.path.dirname(DIAGNOSTIC_FLAG), exist_ok=True)
+    if enabled:
+        for stale in (DIAGNOSTIC_RESULT,):
+            try:
+                os.remove(stale)
+            except FileNotFoundError:
+                pass
+        now = time.time(); temp = DIAGNOSTIC_FLAG + '.tmp'
+        with open(temp, 'w', encoding='utf-8') as handle:
+            json.dump({'enabled_at': now,
+                       'deadline': now + DIAGNOSTIC_DURATION_SECONDS}, handle)
+        os.replace(temp, DIAGNOSTIC_FLAG)
+    else:
+        try:
+            os.remove(DIAGNOSTIC_FLAG)
+        except FileNotFoundError:
+            pass
+    return {'ok': True, **diagnostic_capture_state()}
+
+
 def _pid_start_token(pid):
     """PID identity token; prevents killing an unrelated reused PID."""
     if IS_WINDOWS:
@@ -906,12 +982,14 @@ def _active_task_record():
             # a stale task record.  Do not invent an exit code or blame load.
             STATE['detected_stop_reason'] = (
                 'previous_run_interrupted' if proc is None else 'process_exited')
+        _mark_task_resumable(record, STATE['detected_stop_reason'])
         _clear_task_record()
         return None
     expected = record.get('pid_start')
     actual = _pid_start_token(pid)
     if expected and actual and expected != actual:
         STATE['detected_stop_reason'] = 'previous_run_interrupted'
+        _mark_task_resumable(record, STATE['detected_stop_reason'])
         _clear_task_record()
         return None
     return record
@@ -1016,7 +1094,7 @@ _LIVE_STATE_LOCK = threading.Lock()
 _RESULT_PROGRESS = {}
 _RESULT_PROGRESS_LOCK = threading.Lock()
 _RESULT_RECENT_LIMIT = 500
-_OTHER_RESULT_STATUSES = frozenset(('undetermined', 'error', 'need_mac'))
+_OTHER_RESULT_STATUSES = frozenset(OTHER_RESULT_STATUSES)
 _RESULT_QUERY_CACHE = collections.OrderedDict()
 _RESULT_QUERY_LOCK = threading.Lock()
 _RESULT_QUERY_CACHE_LIMIT = 4
@@ -1047,8 +1125,7 @@ def _status_sql(want):
     if want == 'all':
         return '', []
     if want == 'other':
-        return ' AND status IN (?,?,?)', [
-            'undetermined', 'error', 'need_mac']
+        return ' AND ' + OTHER_STATUS_SQL, list(OTHER_RESULT_STATUSES)
     return ' AND status=?', [want]
 
 
@@ -1060,8 +1137,9 @@ def _dense_result_page_existing(path, want, query, limit, skip):
     query = str(query or '').strip()
     query_sql = ''
     if query:
-        query_sql = ' AND email LIKE ?'
-        params.append('%' + query + '%')
+        email_sql, email_params, _ = email_query_sql(query)
+        query_sql = ' AND ' + email_sql
+        params.extend(email_params)
     db = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro',
                          uri=True, timeout=1)
     try:
@@ -1386,21 +1464,176 @@ def _task_history_path(task_id):
     return os.path.join(TASK_HISTORY_DIR, task_id + '.json')
 
 
+def _task_run_dir(task_id):
+    """Return the owned directory for one validated task id."""
+    task_id = str(task_id or '')
+    if not _TASK_ID_RE.fullmatch(task_id):
+        return None
+    return os.path.join(TASK_RUNS_DIR, task_id)
+
+
+def _resume_manifest_path(task_id):
+    directory = _task_run_dir(task_id)
+    return os.path.join(directory, 'resume-manifest.json') if directory else None
+
+
+def _source_identity(path):
+    """Small immutable-source identity used before reopening durable ledgers."""
+    real = os.path.realpath(str(path or ''))
+    stat = os.stat(real)
+    return {'path': real, 'size': int(stat.st_size),
+            'mtime_ns': int(stat.st_mtime_ns)}
+
+
+def _write_resume_manifest(record):
+    task_id = str((record or {}).get('id') or '')
+    path = _resume_manifest_path(task_id)
+    if not path:
+        return False
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    value = dict(record or {}, schema_version=1, updated_at=time.time())
+    temporary = path + f'.tmp-{os.getpid()}-{threading.get_ident()}'
+    with open(temporary, 'w', encoding='utf-8') as handle:
+        json.dump(value, handle, ensure_ascii=False, separators=(',', ':'))
+    os.replace(temporary, path)
+    return True
+
+
+def _resume_runtime_summary(record):
+    """Read bounded per-process stop facts; SQLite remains the source of truth."""
+    processes = max(1, int((record or {}).get('processes') or 1))
+    rows, unknown = [], 0
+    for index in range(processes):
+        # Every resumable byte-stream task is launched through run_mp, even
+        # with one shard.  Its durable checkpoint lives in live-p0.json;
+        # live.json is only the merged dashboard and omits that checkpoint.
+        path = os.path.join(HERE, 'data', f'live-p{index}.json')
+        try:
+            with open(path, encoding='utf-8') as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError, TypeError):
+            payload = {}
+        checkpoint = dict(payload.get('checkpoint') or {})
+        scheduler = dict(payload.get('scheduler') or {})
+        admitted = max(0, int(scheduler.get('admitted') or 0))
+        unknown += admitted
+        rows.append({
+            'process': index, 'next_safe_offset': int(
+                checkpoint.get('next_safe_offset') or 0),
+            'durable_valid_terminal': int(
+                checkpoint.get('durable_valid_terminal') or 0),
+            'durable_skipped_terminal': int(
+                checkpoint.get('durable_skipped_terminal') or 0),
+            'shard_done': bool(checkpoint.get('shard_done')),
+            'unknown_inflight': admitted,
+        })
+    return {'unknown_inflight': unknown, 'checkpoints': rows}
+
+
+def _task_can_resume(record):
+    if not isinstance(record, dict) or not record.get('byte_stream'):
+        return False, '只有字节流任务支持继续运行'
+    if str(record.get('status') or '') == 'complete':
+        return False, '任务已经完成'
+    accounts = str(record.get('accounts') or '')
+    try:
+        current = _source_identity(accounts)
+    except OSError:
+        return False, '源文件不存在'
+    expected = record.get('source_identity') or {}
+    if any(current.get(key) != expected.get(key)
+           for key in ('path', 'size', 'mtime_ns')):
+        return False, '源文件已变化，不能继续旧任务'
+    run_out = str(record.get('run_out') or '')
+    plan = str(record.get('byte_plan') or (run_out[:-6] + '.byte-plan.json'
+               if run_out.endswith('.jsonl') else ''))
+    if not run_out or not plan:
+        return False, '恢复计划路径缺失'
+    # An immediate stop can happen before run_mp publishes the plan.  The
+    # planner is deterministic for the verified source identity and original
+    # settings, so run_mp --resume safely recreates a missing plan.  Existing
+    # ledgers still validate the regenerated fixed_plan_id on open.
+    if os.path.exists(plan) and not os.path.isfile(plan):
+        return False, '恢复计划路径无效'
+    return True, ''
+
+
+def _mark_task_resumable(task_record, reason='process_exited', *, forced=False):
+    run_out = str((task_record or {}).get('run_out') or STATE.get('run_out') or '')
+    task_id = _task_id_from_output(run_out)
+    if not task_id:
+        return None
+    history = _read_task_history_record(task_id) or {}
+    history.update({key: value for key, value in dict(task_record or {}).items()
+                    if key not in ('pid', 'pgid', 'pid_start')})
+    history.setdefault('id', task_id)
+    history.setdefault('run_out', run_out)
+    try:
+        with open(LIVE, encoding='utf-8') as handle:
+            final_live = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        final_live = {}
+    if (final_live.get('finished') and
+            str(final_live.get('status') or '') == 'complete'):
+        history.update(updated_at=time.time(), status='complete', resumable=False,
+                       done=int(final_live.get('done') or history.get('done') or 0),
+                       total=int(final_live.get('total') or history.get('total') or 0),
+                       stop_reason='completed', stop_message='任务正常完成',
+                       unknown_inflight=0)
+        _write_task_history_record(history)
+        _write_resume_manifest(history)
+        return history
+    resumable, blocked = _task_can_resume(history)
+    summary = _resume_runtime_summary(history)
+    paused = str(reason or '') == 'paused'
+    history.update(
+        updated_at=time.time(), stopped_at=time.time(),
+        status=('paused' if paused and resumable else
+                'resumable' if resumable else 'blocked_source_changed'),
+        resumable=resumable, resume_blocked_reason=blocked,
+        stop_reason='forced_kill' if forced else str(reason or 'process_exited'),
+        stop_message=stop_reason_message(reason, forced=forced),
+        unknown_inflight=summary['unknown_inflight'],
+        checkpoints=summary['checkpoints'])
+    _write_task_history_record(history)
+    _write_resume_manifest(history)
+    return history
+
+
+def _allocate_task_output():
+    """Create one collision-free task directory and return its JSONL output."""
+    os.makedirs(TASK_RUNS_DIR, exist_ok=True)
+    stamp = int(time.time() * 1000)
+    while True:
+        task_id = f'run-{stamp}'
+        task_dir = _task_run_dir(task_id)
+        try:
+            os.mkdir(task_dir)
+            return os.path.join(task_dir, task_id + '.jsonl')
+        except FileExistsError:
+            stamp += 1
+
+
 def _task_result_sources(task_id):
-    """Resolve result files for one validated historical task id."""
+    """Resolve new directory-based and legacy flat results for one task."""
     import glob
     task_id = str(task_id or '')
     if not _TASK_ID_RE.fullmatch(task_id):
         return []
     data_dir = os.path.join(HERE, 'data')
-    exact = os.path.join(data_dir, task_id + '.jsonl')
-    values = [exact] if os.path.isfile(exact) else []
-    children = []
-    for value in glob.glob(os.path.join(data_dir, task_id + '-p*.jsonl')):
-        match = re.search(r'-p(\d+)\.jsonl$', value)
-        if match:
-            children.append((int(match.group(1)), value))
-    values.extend(value for _, value in sorted(children))
+    values = []
+    for directory in (_task_run_dir(task_id), data_dir):
+        if not directory:
+            continue
+        exact = os.path.join(directory, task_id + '.jsonl')
+        if os.path.isfile(exact):
+            values.append(exact)
+        children = []
+        for value in glob.glob(os.path.join(directory, task_id + '-p*.jsonl')):
+            match = re.search(r'-p(\d+)\.jsonl$', value)
+            if match:
+                children.append((int(match.group(1)), value))
+        values.extend(value for _, value in sorted(children))
     return _validated_result_paths(values)
 
 
@@ -1431,7 +1664,8 @@ def _write_task_history_record(record):
 
 
 def _new_task_history_record(accounts, total, processes, threads, run_out,
-                             started_at=None):
+                             started_at=None, *, byte_stream=False, settings=None,
+                             source_identity=None, success_registry=''):
     task_id = _task_id_from_output(run_out)
     account_name = re.sub(r'^\d{9,}-', '', os.path.basename(str(accounts or '')))
     return {
@@ -1442,6 +1676,15 @@ def _new_task_history_record(accounts, total, processes, threads, run_out,
         'threads': int(threads or 1),
         'total_threads': min(int(total or 0), int(processes or 1) * int(threads or 1)),
         'status': 'running', 'elapsed': 0, 'by_status': {},
+        'run_out': run_out, 'byte_stream': bool(byte_stream),
+        'byte_plan': run_out[:-6] + '.byte-plan.json'
+                     if byte_stream and str(run_out).endswith('.jsonl') else '',
+        'source_identity': dict(source_identity or {}),
+        'settings': dict(settings or {}),
+        'success_registry': str(success_registry or ''),
+        'attempt_no': 1, 'attempts': [{
+            'attempt': 1, 'started_at': float(started_at or time.time())}],
+        'resumable': False, 'unknown_inflight': 0,
         'version': APP_VERSION,
     }
 
@@ -1459,6 +1702,7 @@ def _sync_task_history(live):
     finished = bool(live.get('finished'))
     status = ('running' if running else
               'complete' if finished and str(live.get('status') or '') == 'complete' else
+              'resumable' if existing.get('resumable') else
               'stopped' if str(live.get('status') or '') == 'stopped' else
               'incomplete' if finished or int(live.get('done') or 0) else 'stopped')
     existing.update(
@@ -1507,7 +1751,17 @@ def task_history(page=1, limit=20, query=''):
         if record and _TASK_ID_RE.fullmatch(str(record.get('id') or '')):
             records[record['id']] = record
     groups = {}
-    for path in glob.glob(os.path.join(HERE, 'data', 'run-*.jsonl')):
+    legacy = glob.glob(os.path.join(HERE, 'data', 'run-*.jsonl'))
+    directory_results = []
+    try:
+        entries = list(os.scandir(TASK_RUNS_DIR))
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.is_dir(follow_symlinks=False) and _TASK_ID_RE.fullmatch(entry.name):
+            directory_results.extend(glob.glob(
+                os.path.join(entry.path, entry.name + '*.jsonl')))
+    for path in legacy + directory_results:
         task_id = _task_id_from_output(path)
         if task_id:
             groups.setdefault(task_id, []).append(path)
@@ -1532,13 +1786,17 @@ def task_history(page=1, limit=20, query=''):
             'id', 'started_at', 'updated_at', 'account_name', 'total', 'done',
             'processes', 'threads', 'total_threads', 'status', 'elapsed',
             'by_status', 'stop_reason', 'stop_message', 'stop_error',
-            'stop_exit_codes', 'successful_cleanup',
-            'version')}
+            'stop_exit_codes', 'successful_cleanup', 'resumable',
+            'resume_blocked_reason', 'unknown_inflight', 'attempt_no',
+            'version', 'settings')}
         item['file_count'] = len(paths)
         item['bytes'] = sum(os.path.getsize(path) for path in paths)
         item['current'] = record.get('id') == current_id
         if item.get('status') == 'running' and not item['current']:
-            item['status'] = 'stopped'
+            can_resume, blocked = _task_can_resume(record)
+            item['status'] = 'resumable' if can_resume else 'blocked_source_changed'
+            item['resumable'] = can_resume
+            item['resume_blocked_reason'] = blocked
         haystack = f"{item.get('id','')} {item.get('account_name','')} {item.get('status','')}".casefold()
         if not query or query in haystack:
             rows.append(item)
@@ -1563,15 +1821,20 @@ def delete_task_history(task_id):
         return {'error': '当前任务正在运行，不能删除'}
     paths = _task_result_sources(task_id)
     meta = _task_history_path(task_id)
+    run_dir = _task_run_dir(task_id)
     removed = 0
     data_dir = os.path.join(HERE, 'data')
     artifacts = set(paths)
-    # Include orphaned byte/dense ledgers even if their JSONL projection is
-    # already gone.  The validated task id prevents arbitrary path expansion.
-    for pattern in (
-            task_id + '.jsonl*', task_id + '-p*.jsonl*',
-            task_id + '-successful-accounts.sqlite3*'):
-        artifacts.update(glob.glob(os.path.join(data_dir, pattern)))
+    # Include orphaned byte/dense ledgers in both the new task directory and
+    # the legacy flat data directory. The validated id contains no separators.
+    directories = [data_dir]
+    if run_dir:
+        directories.insert(0, run_dir)
+    for directory in directories:
+        for pattern in (
+                task_id + '.jsonl*', task_id + '-p*.jsonl*',
+                task_id + '-successful-accounts.sqlite3*'):
+            artifacts.update(glob.glob(os.path.join(directory, pattern)))
     for path in paths:
         for ledger in (_ledger_path(path), _byte_ledger_path(path)):
             artifacts.update((ledger, ledger + '-wal', ledger + '-shm',
@@ -1594,6 +1857,14 @@ def delete_task_history(task_id):
         for key in list(_RESULT_QUERY_CACHE):
             if key and key[0] in paths:
                 _RESULT_QUERY_CACHE.pop(key, None)
+    if run_dir and os.path.isdir(run_dir) and not os.path.islink(run_dir):
+        try:
+            for _, _, files in os.walk(run_dir):
+                removed += len(files)
+            shutil.rmtree(run_dir)
+            removed += 1
+        except OSError as exc:
+            return {'error': f'任务目录清理失败：{type(exc).__name__}'}
     return {'ok': True, 'removed': removed, 'id': task_id}
 
 
@@ -1748,6 +2019,8 @@ def stop_reason_message(reason, forced=False, exit_code=None, error=None):
         return '用户手动停止；超时未退出，已强制结束'
     if reason == 'user_manual_stop':
         return '用户手动停止'
+    if reason == 'paused':
+        return '任务已暂停；已领取线程已完成，可继续运行'
     if reason == 'completed':
         return '任务正常完成'
     if reason == 'worker_incomplete':
@@ -1894,6 +2167,8 @@ def _live_state_uncached():
     live = _multiprocess_ip_pool(live)
     live['running'] = running
     live['pid'] = int(record['pid']) if running else None
+    if running and record.get('pause_file'):
+        live['pause_requested'] = os.path.isfile(str(record['pause_file']))
     live['version'] = APP_VERSION
     if not running:
         cleanup = _finalize_success_cleanup()
@@ -1931,10 +2206,43 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
               per_ip=6, ip_ttl=50.0, timeout=20.0, anisette_workers=0,
               no_register=False, retry=2, item_timeout=None, anisette_proxy=False,
               device_max_uses=100, anisette_timeout=20.0, otp_reuse=15,
-              total_concurrency=None):
+              total_concurrency=None, debug_mode=False, resume_task_id='',
+              start_line=1):
     if is_running():
         return {'error': '已有任务在跑，先停止'}
-    if STATE.get('take_pending') and STATE.get('pending_accounts'):
+    resume_record = None
+    resume_task_id = str(resume_task_id or '')
+    if resume_task_id:
+        if not _TASK_ID_RE.fullmatch(resume_task_id):
+            return {'error': '历史任务标识无效'}
+        resume_record = _read_task_history_record(resume_task_id)
+        if not resume_record:
+            return {'error': '历史任务不存在'}
+        allowed, reason = _task_can_resume(resume_record)
+        if not allowed:
+            return {'error': reason}
+        settings = dict(resume_record.get('settings') or {})
+        accounts = resume_record.get('accounts')
+        threads = resume_record.get('threads') or threads
+        processes = resume_record.get('processes') or processes
+        limit = settings.get('limit', resume_record.get('limit', limit))
+        verify_web = bool(settings.get('verify_web', verify_web))
+        per_ip = settings.get('per_ip', per_ip)
+        ip_ttl = settings.get('ip_ttl', ip_ttl)
+        timeout = settings.get('timeout', timeout)
+        anisette_workers = settings.get('anisette_workers', anisette_workers)
+        no_register = bool(settings.get('no_register', no_register))
+        retry = settings.get('retry', retry)
+        anisette_proxy = bool(settings.get('anisette_proxy', anisette_proxy))
+        device_max_uses = settings.get('device_max_uses', device_max_uses)
+        otp_reuse = settings.get('otp_reuse', otp_reuse)
+        total_concurrency = settings.get('total_concurrency', total_concurrency)
+        debug_mode = bool(settings.get('debug_mode', debug_mode))
+        start_line = int(settings.get('start_line', start_line) or 1)
+    # Default off: enable only when the operator observes a slowdown.
+    set_diagnostic_capture(False, require_running=False)
+    set_debug_mode(debug_mode)
+    if not resume_record and STATE.get('take_pending') and STATE.get('pending_accounts'):
         accounts = STATE['pending_accounts']           # 点"开始"才切换到新文件
         STATE['take_pending'] = False
     if not os.path.exists(accounts):
@@ -1946,6 +2254,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     flow_timeout = max(1.0, float(timeout or 20.0))
     anisette_timeout = flow_timeout
     limit = max(0, int(limit or 0))
+    start_line = max(1, int(start_line or 1))
     byte_stream = _use_byte_stream(accounts)
     prepared = None
     if byte_stream:
@@ -1970,9 +2279,21 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     processes = max(1, min(int(processes or 1), 64))
     requested_total = max(1, min(
         int(total_concurrency or (threads * processes)), 16000))
+    settings_snapshot = {
+        'limit': limit, 'verify_web': bool(verify_web), 'per_ip': int(per_ip),
+        'ip_ttl': float(ip_ttl), 'timeout': flow_timeout,
+        'anisette_workers': int(anisette_workers or 0),
+        'no_register': bool(no_register), 'retry': int(retry or 0),
+        'anisette_proxy': bool(anisette_proxy),
+        'device_max_uses': int(device_max_uses or 0),
+        'otp_reuse': int(otp_reuse or 0),
+        'total_concurrency': requested_total, 'debug_mode': bool(debug_mode),
+        'start_line': start_line,
+    }
     task_spec = TaskSpec.from_stream_local(
         accounts, processes=processes, total_concurrency=requested_total,
-        limit=limit, timeout=flow_timeout, retry=max(0, int(retry or 0)),
+        limit=limit, offset=start_line - 1, timeout=flow_timeout,
+        retry=max(0, int(retry or 0)),
         settings={
             'verify_web': bool(verify_web),
             'per_ip': int(per_ip),
@@ -1998,9 +2319,17 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         if total <= 0 or processes <= 0 or actual_total_threads <= 0:
             return {'error': '账号文件没有可执行记录'}
     _reset_run_artifacts(processes)
-    run_out = os.path.join(HERE, 'data', f'run-{int(time.time())}.jsonl')
+    run_out = (str(resume_record.get('run_out')) if resume_record
+               else _allocate_task_output())
+    pause_file = run_out[:-6] + '.pause-request'
+    try:
+        os.remove(pause_file)
+    except FileNotFoundError:
+        pass
     STATE['run_out'] = run_out
-    success_registry = run_out[:-6] + '-successful-accounts.sqlite3'
+    success_registry = (str(resume_record.get('success_registry') or '')
+                        if resume_record else '') or \
+        run_out[:-6] + '-successful-accounts.sqlite3'
     STATE['success_registry'] = success_registry
     # Source rewriting is paused until winner-order boundary cases are proven.
     STATE['cleanup_success'] = False
@@ -2014,7 +2343,9 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
     discovered_devices = _count_device_slots()
     initial_live = {
         'started': time.strftime('%H:%M:%S'), 'elapsed': 0,
-        'total': total, 'done': 0, 'rate': 0, 'per_hour': 0,
+        'total': int((resume_record or {}).get('total') or total),
+        'done': int((resume_record or {}).get('done') or 0),
+        'rate': 0, 'per_hour': 0,
         'threads': threads, 'processes': processes,
         'total_threads': actual_total_threads,
         'by_status': {}, 'recent': [], 'finished': False,
@@ -2039,6 +2370,8 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
                '--threads', str(threads), '--result-prefix', run_out[:-6],
                '--total-concurrency', str(actual_total_threads),
                '--byte-stream', '--byte-task-id', os.path.basename(run_out[:-6]),
+               '--pause-file', pause_file,
+               '--start-line', str(start_line),
                '--limit', str(limit),
                '--success-registry', success_registry]
         api = proxy_api()
@@ -2054,6 +2387,8 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
                 '--register-timeout', str(flow_timeout),
                 '--web-timeout', str(flow_timeout),
                 '--device-max-uses', str(max(0, int(device_max_uses or 0)))]
+        if resume_record:
+            cmd += ['--resume', '--byte-plan', str(resume_record['byte_plan'])]
         if anisette_workers:
             cmd += ['--anisette-workers', str(anisette_workers)]
         if no_register:
@@ -2138,6 +2473,8 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
             pgid = os.getpgid(proc.pid)
         except OSError:
             pgid = proc.pid
+    attempt_no = (int((resume_record or {}).get('attempt_no') or 1) + 1
+                  if resume_record else 1)
     _write_task_record({
         'pid': proc.pid, 'pgid': pgid, 'pid_start': _pid_start_token(proc.pid),
         'platform': sys.platform,
@@ -2146,17 +2483,46 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         'byte_stream': byte_stream,
         'started_at': STATE['started_at'], 'run_out': STATE['run_out'],
         'success_registry': success_registry, 'cleanup_success': False,
+        'task_id': _task_id_from_output(run_out),
+        'pause_file': pause_file,
+        'byte_plan': (run_out[:-6] + '.byte-plan.json') if byte_stream else '',
+        'source_identity': _source_identity(accounts),
+        'settings': settings_snapshot,
+        'attempt_no': attempt_no,
     })
     try:
-        _write_task_history_record(_new_task_history_record(
-            accounts, total, processes, threads, run_out, STATE['started_at']))
+        if resume_record:
+            history = dict(resume_record)
+            attempt = attempt_no
+            attempts = list(history.get('attempts') or [])
+            attempts.append({'attempt': attempt, 'started_at': STATE['started_at']})
+            history.update(
+                updated_at=time.time(), status='running', resumable=False,
+                resume_blocked_reason='', stopped_at=None,
+                stop_reason='', stop_message='', stop_error='',
+                attempt_no=attempt, attempts=attempts,
+                settings=settings_snapshot, threads=threads, processes=processes,
+                total_threads=actual_total_threads, version=APP_VERSION)
+        else:
+            history = _new_task_history_record(
+                accounts, total, processes, threads, run_out, STATE['started_at'],
+                byte_stream=byte_stream, settings=settings_snapshot,
+                source_identity=_source_identity(accounts),
+                success_registry=success_registry)
+            history['total_threads'] = actual_total_threads
+        history['pause_file'] = pause_file
+        _write_task_history_record(history)
+        _write_resume_manifest(history)
     except (OSError, TypeError, ValueError):
         # 工作进程已经启动；摘要写入失败不能把成功的启动伪装成失败。
         pass
     _TASK_HISTORY_CACHE.update(task_id='', signature=None, written_at=0.0)
     return {'ok': True, 'pid': proc.pid, 'threads': threads, 'processes': processes,
             'limit': limit, 'total': total, 'byte_stream': byte_stream,
-            'total_threads': actual_total_threads}
+            'total_threads': actual_total_threads,
+            'task_id': _task_id_from_output(run_out),
+            'resumed': bool(resume_record),
+            'attempt_no': attempt_no}
 
 
 def _count_device_slots():
@@ -2255,6 +2621,12 @@ def stop_job():
             cleanup = _finalize_success_cleanup(record)
             outcome = _write_stop_outcome(
                 'user_manual_stop', forced=forced, cleanup=cleanup)
+            resumed = _mark_task_resumable(
+                record, 'user_manual_stop', forced=forced)
+            if resumed:
+                outcome.update(resumable=bool(resumed.get('resumable')),
+                               unknown_inflight=int(resumed.get('unknown_inflight') or 0),
+                               task_id=resumed.get('id'))
         else:
             outcome = {'stop_reason': 'stop_failed',
                        'stop_message': 'Windows 任务进程树仍未退出'}
@@ -2292,6 +2664,12 @@ def stop_job():
         cleanup = _finalize_success_cleanup(record)
         outcome = _write_stop_outcome(
             'user_manual_stop', forced=forced, cleanup=cleanup)
+        resumed = _mark_task_resumable(
+            record, 'user_manual_stop', forced=forced)
+        if resumed:
+            outcome.update(resumable=bool(resumed.get('resumable')),
+                           unknown_inflight=int(resumed.get('unknown_inflight') or 0),
+                           task_id=resumed.get('id'))
     else:
         outcome = {'stop_reason': 'stop_failed',
                    'stop_message': '任务进程组仍未退出'}
@@ -2299,6 +2677,49 @@ def stop_job():
     return {'ok': stopped, 'pid': pid, 'pgid': pgid, 'forced': forced,
             **outcome,
             **({} if stopped else {'error': '任务进程组仍未退出'})}
+
+
+def pause_job():
+    """Request a cooperative pause without cancelling inflight accounts."""
+    record = _active_task_record()
+    if not record:
+        return {'error': '没有正在跑的任务'}
+    if not record.get('byte_stream'):
+        return {'error': '只有 V8.18 字节流任务支持安全暂停'}
+    pause_file = str(record.get('pause_file') or
+                     (str(record.get('run_out') or '')[:-6] + '.pause-request'))
+    if not pause_file:
+        return {'error': '暂停请求路径无效'}
+    os.makedirs(os.path.dirname(pause_file), exist_ok=True)
+    atomic_json_replace(pause_file, {
+        'requested_at': time.time(), 'task_id': record.get('task_id'),
+        'mode': 'drain_inflight',
+    })
+    STATE['detected_stop_reason'] = 'paused'
+    try:
+        with open(LIVE, encoding='utf-8') as handle:
+            live = json.load(handle)
+        if isinstance(live, dict):
+            live.update(pause_requested=True, status='pausing')
+            live['startup'] = dict(live.get('startup') or {}, phase='pausing',
+                                   message='正在暂停：等待已领取线程完成')
+            atomic_json_replace(LIVE, live)
+    except (OSError, ValueError, TypeError):
+        pass
+    task_id = str(record.get('task_id') or '')
+    history = _read_task_history_record(task_id) if task_id else None
+    if history:
+        history.update(status='pausing', pause_requested_at=time.time(),
+                       pause_file=pause_file, updated_at=time.time())
+        _write_task_history_record(history)
+    _LIVE_CACHE.update(at=0.0, data=None)
+    return {'ok': True, 'pausing': True, 'task_id': task_id,
+            'message': '暂停请求已发送；正在等待已领取线程完成'}
+
+
+def resume_task(task_id):
+    """Resume one byte-stream history item with its immutable original settings."""
+    return start_job('', 1, 0, resume_task_id=str(task_id or ''))
 
 
 # ----------------------------------------------------------- upload finalize
@@ -2498,10 +2919,13 @@ class Handler(BaseHTTPRequestHandler):
                                'configured': bool(current)})
         if self.path.startswith('/api/live'):
             return self._json(read_live())
+        if self.path.startswith('/api/diagnostics/download'):
+            return self._download_diagnostics()
         if self.path.startswith('/api/diagnostics'):
             from urllib.parse import urlparse, parse_qs
             query = parse_qs(urlparse(self.path).query)
-            result = {'runtime': runtime_environment(), 'running': is_running()}
+            result = {'runtime': runtime_environment(),
+                      **diagnostic_capture_state()}
             if (query.get('benchmark') or ['0'])[0] in ('1', 'true', 'yes'):
                 if result['running']:
                     result['benchmark_error'] = '任务运行中，不执行 CPU 基准以免干扰'
@@ -2513,9 +2937,17 @@ class Handler(BaseHTTPRequestHandler):
             query = parse_qs(urlparse(self.path).query)
             default = STATE['accounts']
             target = (query.get('path') or [default])[0] or default
+            if not target:
+                return self._json({
+                    'name': '', 'path': '', 'total': 0, 'valid_total': 0,
+                    'format_error': 0, 'size': 0, 'empty_selection': True,
+                    'source_state': 'empty',
+                })
             if not _path_allowed(target):
                 return self._json({'error': '只允许读取当前任务文件或 uploads 目录下的文件'})
-            return self._json(analyse_accounts(target, wait=False))
+            info = (_byte_stream_info(target) if _use_byte_stream(target)
+                    else analyse_accounts(target, wait=False))
+            return self._json(info)
         if self.path.startswith('/api/account-files'):
             return self._json(account_file_history())
         if self.path.startswith('/api/local-file-capability'):
@@ -2974,6 +3406,16 @@ class Handler(BaseHTTPRequestHandler):
             if not self._local_file_request_allowed():
                 return self._json({'error': '本地路径功能仅允许从 127.0.0.1 页面使用'})
             return self._json(select_local_account_path(payload.get('path')))
+        if self.path.startswith('/api/diagnostics'):
+            with _LOCK:
+                return self._json(set_diagnostic_capture(
+                    bool(payload.get('enabled')), require_running=True))
+        if self.path.startswith('/api/resume-task'):
+            with _LOCK:
+                return self._json(resume_task(payload.get('id')))
+        if self.path.startswith('/api/pause'):
+            with _LOCK:
+                return self._json(pause_job())
         if self.path.startswith('/api/start'):
             with _LOCK:
                 result = start_job(payload.get('accounts') or STATE['accounts'],
@@ -2994,7 +3436,9 @@ class Handler(BaseHTTPRequestHandler):
                                    float(payload.get('timeout') or 20),
                                    int(payload.get('otp_reuse')
                                        if payload.get('otp_reuse') is not None else 15),
-                                   int(payload.get('total_concurrency') or 0) or None)
+                                   int(payload.get('total_concurrency') or 0) or None,
+                                   bool(payload.get('debug_mode')), '',
+                                   int(payload.get('start_line') or 1))
             return self._json(result)
         if self.path.startswith('/api/stop'):
             with _LOCK:
@@ -3003,6 +3447,27 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK:
                 return self._json(clear_devices())
         return self._json({'error': 'unknown endpoint'})
+
+    def _download_diagnostics(self):
+        if not os.path.isfile(DIAGNOSTIC_RESULT) or not os.path.isfile(DIAGNOSTIC_LOG):
+            return self._json({'error': '诊断数据尚未完成'})
+        size = os.path.getsize(DIAGNOSTIC_LOG)
+        filename = time.strftime('diagnostics-%Y%m%d-%H%M%S.jsonl')
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+        self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
+        self.send_header('Content-Length', str(size))
+        self.end_headers()
+        with open(DIAGNOSTIC_LOG, 'rb') as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        try:
+            os.remove(DIAGNOSTIC_RESULT)
+        except FileNotFoundError:
+            pass
 
     def _upload(self, payload):
         try:
@@ -3177,7 +3642,7 @@ cursor:pointer;transition:.15s}
 padding:6px 10px;font-size:11.5px;white-space:nowrap}
 .btn.danger-outline:hover{background:#fef2f2;border-color:#fca5a5}
 .btn:disabled{opacity:.45;cursor:not-allowed}
-.task-actions{display:grid;grid-template-columns:minmax(0,1fr) 72px 72px;gap:10px}
+.task-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
 .task-actions .btn{padding:10px 12px;white-space:nowrap}
 .device-maintenance{margin-top:10px;padding:8px 10px;border:1px solid var(--line);
 border-radius:8px;background:#fafbfc;display:flex;align-items:center;
@@ -3206,6 +3671,10 @@ font-feature-settings:"tnum" 1,"lnum" 1}
 .prog .bar>i{display:block;height:100%;width:0;background:var(--blue);transition:width .4s}
 .prog .meta{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);
 margin-top:7px;font-family:inherit;font-variant-numeric:tabular-nums}
+.prog .meta{gap:8px;align-items:flex-start;flex-wrap:wrap}
+.progress-right{display:flex;flex-direction:column;align-items:flex-end;gap:3px;
+margin-left:auto;max-width:100%;min-width:0;text-align:right;overflow-wrap:anywhere}
+.skipped-count{font-size:11px;color:var(--dim)}
 .upload-prog{display:none;margin-top:8px}.upload-prog.show{display:block}
 .upload-prog .track{height:8px;background:#eef1f5;border-radius:6px;overflow:hidden}
 .upload-prog .track>i{display:block;width:0;height:100%;background:var(--blue);
@@ -3213,6 +3682,9 @@ transition:width .15s}.upload-prog.error .track>i{background:var(--red)}
 .upload-prog.done .track>i{background:var(--green)}
 .upload-prog .meta{display:flex;justify-content:space-between;gap:10px;margin-top:5px;
 font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
+.upload-counts{font-size:12px;line-height:1.65;margin-top:7px;white-space:pre-line;
+overflow-wrap:anywhere;font-variant-numeric:tabular-nums;color:var(--dim)}
+.upload-prog .meta{flex-wrap:wrap}.upload-prog .meta>span{min-width:0;overflow-wrap:anywhere}
 .upload-prog .cancel-row{display:flex;justify-content:flex-end;margin-top:7px}
 .upload-prog .cancel-upload{width:auto;padding:6px 12px;border-color:#fecaca;
 color:var(--red);font-size:12px;background:#fff}
@@ -3308,6 +3780,7 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
         <div class="drop" id="drop">点击或拖入 .txt / .zip（支持断点续传）</div>
         <input type="file" id="file" accept=".txt,.zip" style="display:none">
         <div class="hint" id="accInfo"></div>
+        <div class="upload-counts" id="uploadCounts" aria-live="polite"></div>
         <div class="upload-prog" id="uploadProgress">
           <div class="track"><i id="uploadBar"></i></div>
           <div class="meta"><span id="uploadPercent">0%</span><span id="uploadDetail">--</span></div>
@@ -3327,6 +3800,13 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
         <input type="hidden" id="processes" value="8">
         <input type="hidden" id="threads" value="100">
         <div class="hint" id="concurrencySplit">800 ÷ 8 = 每进程 100 线程</div>
+      </div>
+
+      <div class="field">
+        <label>起始行</label>
+        <input type="number" id="startLine" value="1" min="1" max="2147483647"
+          placeholder="例如 450000">
+        <div class="hint">填 1 从文件开头；填 450000 则定位第 450,000 行并处理到文件末尾</div>
       </div>
 
       <div class="field">
@@ -3354,14 +3834,20 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
       </div>
 
       <div class="field">
-        <label class="chk"><input type="checkbox" id="vweb"> GSA 判 au=repair 时用 web 复核</label>
+        <label class="chk"><input type="checkbox" id="vweb"> 默认按 SPD 判断；勾选后 secondaryAuth / au=repair 做 Web 复核，以 Web 结果为准</label>
         <label class="chk" style="margin-top:8px"><input type="checkbox" id="asproxy"> 公共头走代理 <span style="color:var(--amber);font-size:11px">（机房 IP 直连 sidestore 超时时勾）</span></label>
+        <label class="chk" style="margin-top:8px"><input type="checkbox" id="debugMode"> 调试模式 <span style="color:var(--amber);font-size:11px">（完整业务明细落库，正常任务不要勾）</span></label>
       </div>
 
       <div class="task-actions">
         <button class="btn primary" id="start">开始</button>
+        <button class="btn ghost" id="pause" disabled>暂停</button>
         <button class="btn danger" id="stop" disabled>停止</button>
         <button class="btn ghost" id="refresh">刷新</button>
+        <button class="btn ghost" id="diagnosticToggle">开始诊断</button>
+      </div>
+      <div class="hint" id="diagnosticHint" style="margin-top:8px">
+        诊断默认关闭；看到速度变慢时点击，只从当时开始记录
       </div>
       <div class="device-maintenance">
         <span><span class="title">设备池维护</span><span class="desc">任务停止后可用</span></span>
@@ -3404,7 +3890,10 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
           <div class="bar"><i id="bar"></i></div>
           <div class="meta">
             <span><b id="pText">0 / 0</b> <span id="pPct">0%</span></span>
-            <span id="pSpeed">-- 条/小时</span>
+            <div class="progress-right">
+              <span id="pSpeed">-- 条/小时</span>
+              <span class="skipped-count" id="pSkipped" aria-live="polite">已跳过：0 次</span>
+            </div>
           </div>
         </div>
 
@@ -3448,7 +3937,8 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
             <option value="need_2fa">双重验证</option>
             <option value="not_found">不存在</option>
             <option value="timeout">超时</option>
-            <option value="other">其他（未归类 + 错误）</option>
+            <option value="other">其他（未判定 / 错误 / 需MAC）</option>
+            <option value="duplicate_skipped">同邮箱已成功，自动跳过</option>
           </select>
           <button class="btn ghost" id="expTxt" style="padding:5px 12px;font-size:12px"
             title="直接导出 账号----密码；选「全部结果」时按分类打包成一个 ZIP，每类一个 txt">导出账号</button>
@@ -3470,7 +3960,7 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
             <th style="width:60px">设备</th><th style="width:82px">设备ID</th>
             <th style="width:72px">使用</th><th style="width:70px">HTTP</th>
             <th style="width:80px">业务码</th><th style="width:190px">Web复核</th>
-            <th>原因（Apple 原文）</th><th style="width:260px">超时详情</th>
+            <th>原因（编号/诊断原文）</th><th style="width:260px">超时详情</th>
           </tr></thead>
           <tbody id="rows"><tr><td colspan="14" style="text-align:center;color:#9ca3af;padding:24px">
             还没有结果</td></tr></tbody>
@@ -3578,9 +4068,15 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
 <script>
 const $ = id => document.getElementById(id);
 const num = n => (n ?? 0).toLocaleString();
+// Compact only summary cards; exact values remain in tooltips, rows and exports.
+const compactNumberFormatter = new Intl.NumberFormat('zh-CN', {
+  notation: 'compact', maximumFractionDigits: 1
+});
+const shortNum = n => Math.abs(n) >= 10000 ? compactNumberFormatter.format(n) : num(n);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({
   '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
 }[ch]));
+const OTHER_RESULT_STATUSES = __OTHER_RESULT_STATUSES__;
 const cls = s => !s ? 'b-gray'
   : ['valid'].includes(s) ? 'b-green'
   : ['wrong_password','not_found'].includes(s) ? 'b-red'
@@ -3694,6 +4190,32 @@ fileInput.addEventListener('change', async e => {
 $('drop').addEventListener('drop', e => {
   if(e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]); });
 
+function renderUploadCounts(counts, kind='txt'){
+  const target = $('uploadCounts');
+  if(!counts || !counts.available){
+    target.textContent = kind === 'zip'
+      ? 'ZIP 上传完成后安全解压；任务开始后边读取边验证'
+      : '上传阶段只写盘；上传后校验文件，任务开始后约1万条有界窗口边读边验证';
+    return;
+  }
+  const label = counts.complete ? '账号总数' : '已解析账号';
+  target.textContent = `${label}：${num(Number(counts.accounts || 0))} 条\n` +
+    `总行数：${num(Number(counts.physical_lines || 0))} 行 · 空行：${num(Number(counts.empty_lines || 0))} 行\n` +
+    `格式异常：${num(Number(counts.format_errors || 0))} 行` +
+    (counts.complete ? ' · 统计完成' : ' · 以服务器已接收完整行计数');
+}
+
+function formatRemainingSeconds(value){
+  const seconds = Math.max(0, Math.ceil(Number(value)||0));
+  if(seconds >= 3600){
+    const hours = Math.floor(seconds/3600);
+    const minutes = Math.floor((seconds%3600)/60);
+    return hours+'小时'+minutes+'分'+(seconds%60)+'秒';
+  }
+  if(seconds >= 60) return Math.floor(seconds/60)+'分'+(seconds%60)+'秒';
+  return seconds+'秒';
+}
+
 async function upload(file){
   const status = $('accInfo');
   const progress = $('uploadProgress');
@@ -3701,6 +4223,7 @@ async function upload(file){
   const percentLabel = $('uploadPercent');
   const detail = $('uploadDetail');
   uploadCancelRequested = false;
+  renderUploadCounts(null, file.name.toLowerCase().endsWith('.zip') ? 'zip' : 'txt');
   cancelUploadBtn.hidden = false;
   cancelUploadBtn.disabled = false;
   cancelUploadBtn.textContent = '取消上传';
@@ -3730,6 +4253,7 @@ async function upload(file){
     const session = await initResponse.json();
     if(!initResponse.ok || session.error) throw new Error(session.error || `HTTP ${initResponse.status}`);
     try{ localStorage.setItem(resumeKey, session.id); }catch(e){}
+    renderUploadCounts(session.line_counts, session.kind);
     if(uploadCancelRequested) throw new Error('上传已取消');
 
     let offset = Number(session.received || 0);
@@ -3747,10 +4271,11 @@ async function upload(file){
             const eta = speed>0 ? Math.max(0,(file.size-overall)/1048576/speed) : 0;
             bar.style.width = `${pct.toFixed(1)}%`;
             percentLabel.textContent = `${pct.toFixed(1)}%`;
-            detail.textContent = `${(overall/1073741824).toFixed(2)} / ${(file.size/1073741824).toFixed(2)} GB · ${speed.toFixed(1)} MB/s · 剩 ${((s)=>s>=60?Math.floor(s/60)+'分'+Math.ceil(s%60)+'秒':Math.ceil(s)+'秒')(Math.ceil(eta))}`;
+            detail.textContent = `${(overall/1073741824).toFixed(2)} / ${(file.size/1073741824).toFixed(2)} GB · ${speed.toFixed(1)} MB/s · 剩 ${formatRemainingSeconds(eta)}`;
             status.textContent = `正在上传 ${file.name}（可断点续传）…`;
           });
           offset = Number(sent.received);
+          renderUploadCounts(sent.line_counts, session.kind);
           lastError = null;
           break;
         }catch(e){
@@ -3768,6 +4293,7 @@ async function upload(file){
       body:JSON.stringify({id:session.id})});
     let state = await finishResponse.json();
     if(!finishResponse.ok || state.error) throw new Error(state.error || `HTTP ${finishResponse.status}`);
+    renderUploadCounts(state.line_counts, session.kind);
     while(state.phase !== 'done'){
       if(state.phase === 'error') throw new Error(state.error || '服务器处理失败');
       const done = Number(state.processed || 0), total = Number(state.process_total || 0);
@@ -3779,6 +4305,7 @@ async function upload(file){
       await new Promise(resolve=>setTimeout(resolve,1000));
       const poll = await fetch('/api/upload-status?id='+encodeURIComponent(session.id)+'&t='+Date.now());
       state = await poll.json();
+      renderUploadCounts(state.line_counts, session.kind);
       if(!poll.ok || state.error) throw new Error(state.error || `HTTP ${poll.status}`);
     }
     const res = state.result;
@@ -3841,10 +4368,18 @@ function uploadPart(uploadId, offset, blob, onProgress){
 
 function renderAccounts(a){
   if(!a || a.error){ $('accInfo').textContent = a ? a.error : ''; return; }
+  if(a.empty_selection){
+    $('accName').textContent = '未选择';
+    $('accInfo').textContent = '请上传账号文件，或从服务器历史文件中选择';
+    renderUploadCounts(null);
+    return;
+  }
   $('accName').textContent = a.name || '';
+  renderUploadCounts(a.upload_counts);
   $('accInfo').textContent = a.byte_stream
-    ? `字节分片流式就绪 · ${(Number(a.size||0)/1073741824).toFixed(2)} GB · 无需预扫描索引`
-    : `${num(a.total)} 条` + (a.format_error ? ` · 格式异常 ${a.format_error}` : '');
+    ? '总数边读取边发现 · 约1万条有界窗口边读边验证 · '+
+      (Number(a.size||0)/1073741824).toFixed(2)+' GB'
+    : num(a.total)+' 条'+(a.format_error ? ' · 格式异常 '+a.format_error : '');
 }
 
 let accountHistoryFiles = [];
@@ -4008,13 +4543,59 @@ async function post(url, body){
   }finally{ clearTimeout(timer); }
 }
 
+let DIAGNOSTIC_ENABLED = false;
+let DIAGNOSTIC_DOWNLOADING = false;
+function applyDiagnosticState(state){
+  DIAGNOSTIC_ENABLED = Boolean(state && state.enabled);
+  const button = $('diagnosticToggle');
+  const seconds = Number(state && state.remaining_seconds) || 0;
+  button.disabled = DIAGNOSTIC_ENABLED;
+  button.textContent = DIAGNOSTIC_ENABLED
+    ? `诊断中 ${seconds}秒（任务继续）` : '开始诊断';
+  button.className = DIAGNOSTIC_ENABLED ? 'btn danger-outline' : 'btn ghost';
+  $('diagnosticHint').textContent = DIAGNOSTIC_ENABLED
+    ? `自动采集60秒CPU、线程、扫描、验证、队列和I/O状态并判断瓶颈；完成后自动下载 · ${state.log || 'data/live-diagnostics.jsonl'}`
+    : '诊断默认关闭；看到速度变慢时点击，任务继续运行，完成后自动下载';
+  $('diagnosticHint').style.color = DIAGNOSTIC_ENABLED ? 'var(--amber)' : 'var(--dim)';
+}
+async function loadDiagnosticState(){
+  try{
+    const state = await (await fetch('/api/diagnostics?t='+Date.now())).json();
+    if(state.error) return;
+    applyDiagnosticState(state);
+    if(state.ready && !DIAGNOSTIC_DOWNLOADING){
+      DIAGNOSTIC_DOWNLOADING = true;
+      $('diagnosticHint').textContent = '诊断完成，正在自动下载诊断数据…';
+      window.location.href = '/api/diagnostics/download?t='+Date.now();
+      setTimeout(()=>{
+        DIAGNOSTIC_DOWNLOADING = false;
+        $('diagnosticHint').textContent = '诊断完成，数据已自动下载；验证任务继续运行';
+        $('diagnosticHint').style.color = 'var(--green)';
+      }, 1200);
+    }
+  }catch(e){}
+}
+async function toggleDiagnostics(){
+  const button = $('diagnosticToggle');
+  button.disabled = true;
+  const state = await post('/api/diagnostics', {enabled:true});
+  if(state.error){
+    button.disabled = false;
+    $('diagnosticHint').textContent = '✕ ' + state.error;
+    $('diagnosticHint').style.color = 'var(--red)';
+    return;
+  }
+  applyDiagnosticState(state);
+}
+
 const DEVICE_MAX_USES_KEY = 'gsa.device_max_uses';
 const TASK_SETTINGS_KEY = 'gsa.task_settings.v1';
 const TASK_NUMBER_FIELDS = {
   totalConcurrency:[1,16000], coreCount:[1,64], perip:[1,50], ttl:[10,600],
-  otpreuse:[0,50], retry:[0,5], timeout:[3,120], deviceMaxUses:[0,100000]
+  otpreuse:[0,50], retry:[0,5], timeout:[3,120], deviceMaxUses:[0,100000],
+  startLine:[1,2147483647]
 };
-const TASK_CHECK_FIELDS = ['vweb','asproxy'];
+const TASK_CHECK_FIELDS = ['vweb','asproxy','debugMode'];
 function clampSetting(id, raw){
   const [low, high] = TASK_NUMBER_FIELDS[id];
   const fallback = Number.parseInt($(id).defaultValue, 10) || low;
@@ -4064,7 +4645,9 @@ async function start(){
     timeout:+$('timeout').value,
     retry:+$('retry').value,
     anisette_proxy:$('asproxy').checked,
-    device_max_uses:settings.deviceMaxUses};
+    device_max_uses:settings.deviceMaxUses,
+    start_line:settings.startLine,
+    debug_mode:$('debugMode').checked};
   $('start').disabled = true; $('hint').textContent='启动中…';
   $('hint').style.color = 'var(--dim)';
   const res = await post('/api/start', body);
@@ -4074,6 +4657,7 @@ async function start(){
     $('start').disabled = false;
   }else{
     resetResultsForNewTask(res.total);
+    applyDiagnosticState({enabled:false});
     $('hint').textContent = '';
   }
 }
@@ -4103,6 +4687,17 @@ async function stop(){
   $('hint').style.color = res.error ? 'var(--red)' : 'var(--dim)';
   await tick();
 }
+async function pause(){
+  if(!window.confirm('暂停后不再领取新账号，已领取线程会完成并落库。确认暂停？')) return;
+  $('pause').disabled = true;
+  $('hint').textContent = '正在暂停：等待已领取线程完成…';
+  $('hint').style.color = 'var(--amber)';
+  const res = await post('/api/pause');
+  $('hint').textContent = res.error ? ('✕ ' + res.error)
+    : (res.message || '暂停请求已发送');
+  $('hint').style.color = res.error ? 'var(--red)' : 'var(--amber)';
+  await tick();
+}
 async function clearDevices(){
   if(!window.confirm('确定清空所有已注册设备？清空后下次任务需要重新注册。')) return;
   const button = $('clearDevices');
@@ -4121,8 +4716,10 @@ async function clearDevices(){
   await tick();
 }
 $('start').onclick = start;
+$('pause').onclick = pause;
 $('stop').onclick = stop;
 $('refresh').onclick = () => { shownAccounts=null; tick(); };
+$('diagnosticToggle').onclick = toggleDiagnostics;
 $('clearDevices').onclick = clearDevices;
 
 /* ---- 总并发按用户填写的核心数（进程数）均分 ---- */
@@ -4252,6 +4849,9 @@ function updateResultContext(){
 }
 function taskStatusLabel(status){
   return ({running:'运行中',complete:'已完成',incomplete:'未完成',stopped:'已停止',
+           resumable:'已停止，可继续',paused:'已暂停，可继续',pausing:'正在暂停',
+           resuming:'恢复中',stopping:'停止中',
+           blocked_source_changed:'源已变化',failed_nonresumable:'不可恢复',
            archived:'历史结果'})[status] || status || '历史结果';
 }
 function taskTime(value){
@@ -4266,10 +4866,12 @@ function taskHistoryRow(item){
     `${num(item.processes||1)} 进程 × ${num(item.threads)} 线程`;
   const elapsed = item.elapsed == null ? '--' : `${Number(item.elapsed).toFixed(1)} 秒`;
   const size = `${(Number(item.bytes||0)/1048576).toFixed(1)} MB`;
+  const busy = ['running','pausing','resuming','stopping'].includes(String(item.status||''));
+  const startLine = Number((item.settings||{}).start_line || 1);
   return `<div class="task-history-item" data-task-id="${esc(item.id)}">
     <input type="checkbox" data-select-task="${esc(item.id)}"
       ${TASK_HISTORY_SELECTED.has(String(item.id))?'checked':''}
-      ${item.status==='running'?'disabled title="运行中的任务不能删除"':''}>
+      ${busy?'disabled title="运行中的任务不能删除"':''}>
     <div class="task-history-main">
       <div class="task-history-title">
         <span class="file">${esc(item.account_name||'历史任务')}</span>
@@ -4280,19 +4882,24 @@ function taskHistoryRow(item){
         <span>${esc(taskTime(item.started_at))}</span><span>${esc(item.id)}</span>
         <span>${done} / ${total} 条</span><span>${esc(concurrency)}</span>
         <span>${esc(elapsed)}</span><span>${esc(size)}</span>
+        <span>起始行 ${num(startLine)}</span>
+        <span>第 ${num(item.attempt_no||1)} 次运行</span>
+        ${Number(item.unknown_inflight||0) ? `<span>停止时未知 ${num(item.unknown_inflight)} 条，将重新验证</span>` : ''}
         ${item.stop_message ? `<span>停止原因：${esc(item.stop_message)}</span>` : ''}
+        ${item.resume_blocked_reason ? `<span>不可继续：${esc(item.resume_blocked_reason)}</span>` : ''}
       </div>
     </div>
     <div class="task-history-actions">
+      ${item.resumable ? `<button class="btn primary" type="button" data-resume-task="${esc(item.id)}">继续运行</button>` : ''}
       <button class="btn ghost" type="button" data-open-task="${esc(item.id)}">查看结果</button>
       <button class="btn danger-outline" type="button" data-delete-task="${esc(item.id)}"
-        ${item.status==='running'?'disabled':''}>删除</button>
+        ${busy?'disabled':''}>删除</button>
     </div>
   </div>`;
 }
 function updateTaskHistorySelection(){
   const rows = (TASK_HISTORY_DATA && TASK_HISTORY_DATA.rows) || [];
-  const selectable = rows.filter(item => item.status !== 'running');
+  const selectable = rows.filter(item => !['running','pausing','resuming','stopping'].includes(item.status));
   const selectedOnPage = selectable.filter(item => TASK_HISTORY_SELECTED.has(String(item.id))).length;
   const selectAll = $('selectAllTaskHistory');
   selectAll.disabled = selectable.length === 0;
@@ -4356,7 +4963,7 @@ $('taskHistoryPrev').onclick = () => loadTaskHistory(TASK_HISTORY_PAGE-1);
 $('taskHistoryNext').onclick = () => loadTaskHistory(TASK_HISTORY_PAGE+1);
 $('selectAllTaskHistory').onchange = e => {
   for(const item of (TASK_HISTORY_DATA && TASK_HISTORY_DATA.rows) || []){
-    if(item.status === 'running') continue;
+    if(['running','resuming','stopping'].includes(item.status)) continue;
     if(e.target.checked) TASK_HISTORY_SELECTED.add(String(item.id));
     else TASK_HISTORY_SELECTED.delete(String(item.id));
   }
@@ -4391,6 +4998,21 @@ $('taskHistoryList').addEventListener('change', e => {
 $('taskHistoryList').addEventListener('click', async e => {
   const openButton = e.target.closest && e.target.closest('[data-open-task]');
   const deleteButton = e.target.closest && e.target.closest('[data-delete-task]');
+  const resumeButton = e.target.closest && e.target.closest('[data-resume-task]');
+  if(resumeButton){
+    const id = resumeButton.dataset.resumeTask;
+    if(!window.confirm('从上次安全停止位置继续这个任务？停止时未提交的任务会重新验证。')) return;
+    resumeButton.disabled = true;
+    resumeButton.textContent = '恢复中…';
+    const result = await post('/api/resume-task', {id});
+    if(result.error){ window.alert(result.error); resumeButton.disabled = false; resumeButton.textContent = '继续运行'; return; }
+    setTaskHistoryModal(false);
+    RESULT_TASK_ID = ''; RESULT_TASK_LABEL = ''; HIST = null;
+    resetResultsForNewTask(result.total);
+    $('hint').textContent = `已从断点继续：第 ${num(result.attempt_no||2)} 次运行`;
+    await tick();
+    return;
+  }
   if(openButton){
     const item = (TASK_HISTORY_DATA.rows||[]).find(row=>row.id===openButton.dataset.openTask);
     if(item) openTaskResult(item);
@@ -4417,7 +5039,22 @@ $('currentResults').onclick = () => {
 };
 
 /* ---- 主循环 ---- */
-function setStat(id, v){ $(id).textContent = num(v); }
+function setStat(id, v){
+  const el = $(id);
+  const raw = Number(v ?? 0);
+  const value = Number.isFinite(raw) ? raw : 0;
+  el.textContent = shortNum(value);
+  el.title = `精确值：${num(value)}`;
+  el.setAttribute?.('aria-label', el.title);
+}
+function renderSkippedCount(v){
+  const el = $('pSkipped');
+  const raw = Number(v ?? 0);
+  const count = Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
+  el.textContent = `已跳过：${shortNum(count)} 次`;
+  el.title = `同邮箱已有成功标记，跳过 ${num(count)} 次；按记录次数统计，不是去重账号数`;
+  el.setAttribute?.('aria-label', `已跳过 ${num(count)} 次`);
+}
 let LIVE_READ_FAILURES = 0;
 let LAST_LIVE_SUCCESS_AT = 0;
 
@@ -4466,8 +5103,9 @@ async function tick(){
   setStat('sInactive', by.not_active);
   setStat('s2fa', by.need_2fa); setStat('sNF', by.not_found);
   setStat('sTO', by.timeout);
-  setStat('sOther', (by.undetermined||0)+(by.error||0)+(by.need_mac||0)
-    +(by.duplicate_skipped||0));
+  setStat('sOther', OTHER_RESULT_STATUSES.reduce(
+    (count, status) => count + Number(by[status] || 0), 0));
+  renderSkippedCount(by.duplicate_skipped);
 
   const pct = total ? done/total*100 : 0;
   $('bar').style.width = pct.toFixed(1)+'%';
@@ -4521,7 +5159,8 @@ async function tick(){
   const startupLabels = {
     device_scan:'扫描设备', device_load:'读取设备', spawning:'启动进程',
     proxy_fetch:'拉取代理', device_register:'注册设备', public_header:'获取公共头', ready:'准备就绪',
-    running:'业务校验', complete:'任务完成', stopped:'任务停止'
+    running:'业务校验', pausing:'正在暂停', paused:'已暂停',
+    complete:'任务完成', stopped:'任务停止'
   };
   const startupActive = Boolean(d.running && done === 0 && startup.phase);
   $('startupPanel').classList.toggle('show', startupActive);
@@ -4563,21 +5202,27 @@ async function tick(){
     .map(([k,v])=>`${k} ${num(v)}`).join(' · ');
   $('mRegErr').textContent = `注册换代理 ${num(d.register_errors)}`
     + (reTop ? ` · ${reTop}` : '');
-  $('mEta').textContent = d.eta == null ? '--' : `剩 ${((s)=>s>=60?Math.floor(s/60)+'分'+Math.ceil(s%60)+'秒':Math.ceil(s)+'秒')(Math.round(d.eta))}`;
+  $('mEta').textContent = d.eta == null ? '--' : `剩 ${formatRemainingSeconds(d.eta)}`;
 
   const stoppedReason = d.stop_message || '未知原因';
   $('stateTag').innerHTML = d.running
-    ? `<span class="dot" style="background:var(--blue)"></span>${startupActive ? '启动中 · '+(startupLabels[startup.phase] || '初始化') : '运行中'}`
+    ? d.pause_requested
+      ? `<span class="dot" style="background:var(--amber)"></span>正在暂停 · 等待已领取线程完成`
+      : `<span class="dot" style="background:var(--blue)"></span>${startupActive ? '启动中 · '+(startupLabels[startup.phase] || '初始化') : '运行中'}`
     : d.finished
       ? `<span class="dot" style="background:var(--green)"></span>${d.status==='complete'?'已完成':'部分完成'}`
       : `<span class="dot" style="background:#9ca3af"></span>已停止 · ${esc(stoppedReason)}`;
   // 只有确认状态后才改按钮；fetch 失败时保持原样，避免永久 disabled
   if(typeof d.running === 'boolean'){
     $('start').disabled = d.running;
+    $('pause').disabled = !d.running || Boolean(d.pause_requested);
     $('stop').disabled = !d.running;
     $('accountHistory').disabled = d.running;
     $('accountHistory').dataset.running = d.running ? '1' : '0';
     $('manageAccountFiles').disabled = d.running;
+    // Start/stop responses own the capture button state.  A live.json frame
+    // may be up to five seconds old and must never undo a recent click.
+    if(!d.running) applyDiagnosticState({enabled:false});
   }
   const cleanup = d.successful_cleanup || {};
   $('modeHint').textContent = startupActive
@@ -4785,8 +5430,11 @@ async function loadAccounts(path){
   renderAccounts(a);
 }
 restoreTaskSettings(); loadAccounts(); loadAccountHistory(); loadLocalFileCapability();
+loadDiagnosticState();
 tick(); setInterval(tick, 1000);
+setInterval(loadDiagnosticState, 1000);
 </script></body></html>"""
+PAGE = PAGE.replace('__OTHER_RESULT_STATUSES__', json.dumps(OTHER_RESULT_STATUSES))
 PAGE = PAGE.replace('__APP_VERSION__', APP_VERSION)
 
 
@@ -4799,9 +5447,12 @@ def main():
                     help='控制台密码，默认 mtx123')
     ap.add_argument('--accounts', default=None,
                     help='账号文件；不传时自动恢复最后一次上传')
+    ap.add_argument('--browser-select', action='store_true',
+                    help='启动时不预选账号文件，由浏览器上传或选择历史文件')
     ap.add_argument('--python', default=PYTHON)
     args = ap.parse_args()
-    STATE['accounts'] = args.accounts or _startup_accounts()
+    STATE['accounts'] = ('' if args.browser_select
+                         else args.accounts or _startup_accounts())
     PYTHON = args.python
     if not os.path.exists(PYTHON):
         print(f'警告: 找不到解释器 {PYTHON}')
@@ -4809,7 +5460,7 @@ def main():
     PASSWORD = args.password or 'mtx123'
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f'控制台: http://{args.host}:{args.port}   密码: {PASSWORD}')
-    print(f'账号文件: {STATE["accounts"]}')
+    print(f'账号文件: {STATE["accounts"] or "未选择（请在浏览器上传或选择）"}')
     try:
         server.serve_forever()
     except KeyboardInterrupt:

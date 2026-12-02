@@ -12,3 +12,8 @@ python-socks>=2.7,<3
 # 异步实验模块与相关回归测试（当前 Web 生产入口仍使用线程模型）
 aiohttp>=3.10,<4
 aiohttp-socks>=0.10,<1
+
+# Verified GSA SPD AES-CBC decryption
+cryptography==51.0.0
+cffi==2.1.1
+pycparser==3.12

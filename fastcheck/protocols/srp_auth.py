@@ -90,7 +90,7 @@ def s2k_fo(password: str, salt: bytes, iters: int) -> bytes:
 class SRPClient:
     """Client half of Apple's GSA SRP handshake (one instance per account)."""
 
-    __slots__ = ("I", "P", "a", "A", "A_bytes", "k", "K", "M1", "M2_expected")
+    __slots__ = ("I", "P", "a", "A", "A_bytes", "k", "K", "S_bytes", "M1", "M2_expected")
 
     def __init__(self, username: str, password: str):
         self.I = username.encode("utf-8")
@@ -100,6 +100,7 @@ class SRPClient:
         self.A_bytes = pad(self.A)
         self.k = _K_MULTIPLIER
         self.K = b""
+        self.S_bytes = b""
         self.M1 = b""
         self.M2_expected = b""
 
@@ -116,7 +117,8 @@ class SRPClient:
         x = b2i(H(salt, inner))
         S = mod_pow((B - self.k * mod_pow(g, x, N)) % N,
                     self.a + u * x, N)
-        self.K = H(i2b(S))
+        self.S_bytes = i2b(S)
+        self.K = H(self.S_bytes)
         self.M1 = H(_H_N_XOR_H_G, H(self.I), salt, self.A_bytes, B_bytes, self.K)
         self.M2_expected = H(self.A_bytes, self.M1, self.K)
         return self.M1

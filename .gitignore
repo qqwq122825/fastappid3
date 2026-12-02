@@ -41,3 +41,8 @@ web-1proc.py
 *.byte-plan.json
 windows-startup.log
 windows-server-startup.log
+
+# Local release packages and private evidence
+/VERIFIED_*/
+/dist/
+/diagnostic/

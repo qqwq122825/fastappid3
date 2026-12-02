@@ -17,6 +17,7 @@ class TaskHistoryTests(unittest.TestCase):
         self.patches = [
             mock.patch.object(web, 'HERE', self.root),
             mock.patch.object(web, 'TASK_HISTORY_DIR', self.history),
+            mock.patch.object(web, 'TASK_RUNS_DIR', os.path.join(self.data, 'tasks')),
             mock.patch.dict(web.STATE, {
                 'run_out': '', 'started_at': 0, 'accounts': '', 'threads': 1,
                 'processes': 1, 'total': 0,
@@ -39,6 +40,56 @@ class TaskHistoryTests(unittest.TestCase):
                     'status': 'timeout' if index == 0 else 'locked',
                 }) + '\n')
         return path
+
+    def write_task_dir_rows(self, task_id, suffix='-p0', count=3):
+        directory = os.path.join(self.data, 'tasks', task_id)
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f'{task_id}{suffix}.jsonl')
+        with open(path, 'w', encoding='utf-8') as handle:
+            for index in range(count):
+                handle.write(json.dumps({
+                    'email': f'dir{index}@example.com',
+                    'status': 'locked',
+                }) + '\n')
+        return path
+
+    def test_allocator_creates_one_isolated_task_directory(self):
+        with mock.patch.object(web.time, 'time', return_value=1795840100.125):
+            output = web._allocate_task_output()
+        task_id = 'run-1795840100125'
+        self.assertEqual(
+            os.path.join(self.data, 'tasks', task_id, task_id + '.jsonl'),
+            output)
+        self.assertTrue(os.path.isdir(os.path.dirname(output)))
+
+    def test_directory_task_supports_history_query_and_delete(self):
+        task_id = 'run-1795840101125'
+        selected_path = self.write_task_dir_rows(task_id, count=2)
+        web._write_task_history_record({
+            'id': task_id, 'started_at': 1795840101, 'updated_at': 1795840102,
+            'account_name': 'large.txt', 'total': 2, 'done': 2,
+            'processes': 1, 'threads': 2, 'total_threads': 2,
+            'status': 'complete', 'elapsed': 1, 'by_status': {'locked': 2},
+        })
+        history = web.task_history(page=1, limit=20)
+        self.assertEqual(task_id, history['rows'][0]['id'])
+        handler = object.__new__(web.Handler)
+        queried = handler._results('all', limit=20, page=1, task_id=task_id)
+        self.assertEqual(2, queried['total'])
+        descriptor = {'kind': 'fixture'}
+        with mock.patch.object(web, '_active_task_record', return_value=None), \
+                mock.patch.object(web, '_resolve_result_ledger',
+                                  return_value=descriptor), \
+                mock.patch.object(handler, '_export_ledgers',
+                                  return_value={'ok': True}) as export:
+            exported = handler._export('all', 'txt', task_id=task_id)
+        self.assertTrue(exported['ok'])
+        self.assertEqual([os.path.realpath(selected_path)], export.call_args.args[0])
+        with mock.patch.object(web, 'is_running', return_value=False):
+            deleted = web.delete_task_history(task_id)
+        self.assertTrue(deleted['ok'])
+        self.assertFalse(os.path.exists(selected_path))
+        self.assertFalse(os.path.exists(os.path.dirname(selected_path)))
 
     def test_history_lists_metadata_without_exposing_paths(self):
         task_id = 'run-1795840000'

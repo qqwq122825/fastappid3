@@ -832,7 +832,10 @@ new vm.Script(input.source, {filename: 'web-inline.js'}).runInContext(context);
         self.assertIn("valid:'密码正确'", web.PAGE)
         self.assertNotIn('id="sMac"', web.PAGE)
         self.assertNotIn('<option value="need_mac">需要真机</option>', web.PAGE)
-        self.assertIn('(by.need_mac||0)', web.PAGE)
+        self.assertIn('need_mac', web._OTHER_RESULT_STATUSES)
+        self.assertNotIn('duplicate_skipped', web._OTHER_RESULT_STATUSES)
+        self.assertIn('OTHER_RESULT_STATUSES.reduce(', web.PAGE)
+        self.assertNotIn('__OTHER_RESULT_STATUSES__', web.PAGE)
 
     def test_not_active_results_have_summary_filter_and_label(self):
         self.assertIn('id="sInactive"', web.PAGE)
