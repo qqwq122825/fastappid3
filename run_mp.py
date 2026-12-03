@@ -148,10 +148,10 @@ def assign_device_slots(jobs, persisted_slots, slot_base=0):
     return jobs
 
 
-def spawn(args, jobs):
+def spawn(args, jobs, *, append_logs=False):
     procs = []
     for job in jobs:
-        cmd = [PYTHON, WORKER,
+        cmd = [PYTHON, '-X', 'faulthandler', WORKER,
                '--accounts', args.accounts,
                '--threads', str(job['threads']),
                '--offset', str(job['offset']),
@@ -194,11 +194,20 @@ def spawn(args, jobs):
         if args.anisette_workers:
             cmd += ['--anisette-workers', str(args.anisette_workers)]
         log_path = os.path.join(DATA, f'mp-p{job["index"]}.log')
-        log = open(log_path, 'w', encoding='utf-8')
+        log = open(log_path, 'a' if append_logs else 'w', encoding='utf-8')
         try:
+            if append_logs:
+                log.write('\n===== 子进程自动恢复启动 '
+                          f'{time.strftime("%Y-%m-%d %H:%M:%S")} =====\n')
+                log.flush()
+            child_env = utf8_child_environment()
+            # Preserve a Python stack when Windows reports a native access
+            # violation before buffered output reaches the child log.
+            child_env.setdefault('PYTHONUNBUFFERED', '1')
+            child_env.setdefault('PYTHONFAULTHANDLER', '1')
             proc = subprocess.Popen(
                 cmd, cwd=HERE, stdout=log, stderr=subprocess.STDOUT,
-                env=utf8_child_environment())
+                env=child_env)
         finally:
             # The child owns its duplicated stdout descriptor after Popen.
             # Close the parent wrapper so repeated runs do not leak log FDs.
@@ -213,6 +222,27 @@ def spawn(args, jobs):
               f'加载设备={len(job["device_slots"])} 新槽位={job["new_slot_start"]}'
               f'+{job["new_slot_step"]} pid={proc.pid}')
     return procs
+
+
+def restart_crashed_workers(args, jobs, max_restarts=1):
+    """Restart native-crashed workers from their durable ledger once."""
+    retry = []
+    for job in jobs:
+        proc = job.get('proc')
+        code = proc.poll() if proc is not None else None
+        restarts = int(job.get('restart_count') or 0)
+        if code in (None, 0) or restarts >= max(0, int(max_restarts)):
+            continue
+        job['restart_count'] = restarts + 1
+        job['last_crash_exit_code'] = int(code)
+        retry.append(job)
+    if not retry:
+        return []
+    detail = '、'.join(
+        f'P{int(job["index"])+1}={job["last_crash_exit_code"]}' for job in retry)
+    print(f'检测到子进程异常退出，自动从耐久检查点恢复（第 1 次）：{detail}',
+          flush=True)
+    return spawn(args, retry, append_logs=True)
 
 
 def read_live(path):
@@ -842,6 +872,7 @@ def main():
 
     try:
         while not stop:
+            restart_crashed_workers(args, procs)
             alive = [job for job in procs if job['proc'].poll() is None]
             payload = merge(procs, started, expected_total, wall_started)
             diagnostic_enabled = diagnostic_capture_enabled()
