@@ -20,8 +20,10 @@ import sys
 import threading
 import time
 
-from simple import (device_profile, load_accounts, local_exception_result,
-                    proxy_api_default, refine_status, retry_kind)
+from simple import (attempt_debug_record, device_profile,
+                    finalize_retry_exhausted, load_accounts,
+                    local_exception_result, proxy_api_default, refine_status,
+                    retry_kind)
 
 
 _SECRET_RE = None
@@ -371,6 +373,7 @@ async def run(args) -> int:
                 retire_route = False
                 result = None
                 attempt_ms = []                 # 每次 gs.check 的实际墙钟耗时
+                attempt_details = []            # 每次 GSA 的 EC/HSC/AU/重试原因
                 budget_left_ms = None            # 预算耗尽时还剩多少（负数=超出）
                 retry_ip_ms = []                 # 重试换 IP 时 acquire_ip 的等待耗时
                 ip_wait_none = False             # 重试里是否因为「等不到 IP」而中断
@@ -393,6 +396,8 @@ async def run(args) -> int:
                                       'detail': '单条预算耗尽', 'http': 0}
                             retry_reason = 'budget'
                             budget_hit = True
+                            attempt_details.append(attempt_debug_record(
+                                result, attempts, 'timeout', 'budget'))
                             budget_left_ms = round((deadline - time.perf_counter()) * 1000, 1)
                             emit_event('budget_exhausted', tid=tid, slot=slot,
                                        email=email, attempts=attempts,
@@ -420,8 +425,13 @@ async def run(args) -> int:
                         attempt_ms.append(round((time.perf_counter() - _a0) * 1000, 1))
                         status = refine_status(result, result_bucket(result))
                         kind, why = retry_kind(result, status)
+                        attempt_details.append(attempt_debug_record(
+                            result, attempts, kind, why,
+                            attempt_ms[-1] if attempt_ms else None))
                         if kind is None or attempts > args.retry:
                             retry_reason = why if attempts > 1 else ''
+                            if kind is not None and attempts > args.retry:
+                                finalize_retry_exhausted(result)
                             break
                         retry_reason = why
                         await close_transport(transport)
@@ -445,6 +455,10 @@ async def run(args) -> int:
                             otp_used = 1
                 except Exception as exc:  # noqa: BLE001
                     result = local_exception_result(exc)
+                    failure_kind, failure_why = retry_kind(result, 'timeout')
+                    attempt_details.append(attempt_debug_record(
+                        result, max(1, attempts), failure_kind, failure_why,
+                        attempt_ms[-1] if attempt_ms else None))
                 elapsed = (time.perf_counter() - t0) * 1000
                 result = result or {'status': 'error', 'detail': 'no result'}
                 raw_status = str(result.get('status') or 'error')
@@ -461,7 +475,8 @@ async def run(args) -> int:
                     'http': result.get('http'), 'ms': round(elapsed, 1),
                     'thread_cpu_ms': 0.0, 'attempts': attempts,
                     'retry_reason': retry_reason, 'budget_hit': budget_hit,
-                    'attempt_ms': attempt_ms, 'budget_left_ms': budget_left_ms,
+                    'attempt_ms': attempt_ms, 'attempt_details': attempt_details,
+                    'budget_left_ms': budget_left_ms,
                     'retry_ip_ms': retry_ip_ms, 'ip_wait_none': ip_wait_none,
                 }
                 detail_lower = row['detail'].lower()

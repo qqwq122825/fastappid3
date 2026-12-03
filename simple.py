@@ -133,6 +133,39 @@ def compact_result_payload(row, debug=False):
         compact['gsa_au_events'] = [{key: event.get(key) for key in (
             'stage', 'state', 'au', 'ec', 'hsc', 'http', 'spd_present')}
             for event in events[-2:] if isinstance(event, dict)]
+    attempt_details = value.get('attempt_details')
+    if isinstance(attempt_details, list):
+        allowed = ('attempt', 'stage', 'status', 'http', 'ec', 'hsc',
+                   'au_state', 'au', 'retry_kind', 'retry_reason',
+                   'timeout_like', 'elapsed_ms')
+        bounded_details = [
+            {key: item.get(key) for key in allowed if key in item}
+            for item in attempt_details[-16:] if isinstance(item, dict)
+        ]
+        # A normal one-attempt result already persists its final AU events.
+        # Keep the extra trace only when it explains retries/timeouts, avoiding
+        # per-row storage growth on multi-gigabyte account files.
+        if (len(bounded_details) > 1
+                or any(item.get('timeout_like') for item in bounded_details)):
+            compact['attempt_details'] = bounded_details
+    retry_reason = value.get('retry_reason')
+    if isinstance(retry_reason, str) and retry_reason:
+        compact['retry_reason'] = retry_reason[:96]
+    retry_ip_ms = value.get('retry_ip_ms')
+    if isinstance(retry_ip_ms, list):
+        compact['retry_ip_ms'] = [
+            round(float(item), 1) for item in retry_ip_ms[-15:]
+            if isinstance(item, (int, float))
+        ]
+    for key in ('proxy_changed', 'ip_wait_none'):
+        if type(value.get(key)) is bool:
+            compact[key] = value[key]
+    try:
+        proxy_change_count = int(value.get('proxy_change_count') or 0)
+    except (TypeError, ValueError, OverflowError):
+        proxy_change_count = 0
+    if proxy_change_count > 0:
+        compact['proxy_change_count'] = proxy_change_count
     for key in ('spd_ut', 'spd_authmode'):
         if type(value.get(key)) is int:
             compact[key] = value[key]
@@ -790,6 +823,7 @@ DEVICE_ENVIRONMENT_REASON = (
 
 # Apple 对部分账号要求"必须用真 Mac 登录"，GSA 通道满足不了，不重试也不改判
 EC_NEED_MAC = -23782
+EC_COMPLETE_SUSPICIOUS = -20970
 
 # macOS Sonoma candidate profile. Only newly allocated identities use this profile.
 # Keep version/build/UA/model together; never rewrite a provisioned old identity.
@@ -805,12 +839,80 @@ def device_profile(pool, slot):
     return assign_device_profile(pool, slot)
 
 
+def suspicious_complete_result(result):
+    """Return true only for the ambiguous post-init -20970 response.
+
+    Reaching complete proves that init supplied an SRP challenge, but a
+    complete error without a verified M2 does not prove that the password was
+    accepted.  Apple has returned a later correct/wrong-password verdict for
+    some of these rows, so they must rotate IP and remain separate from a
+    confirmed init/iForgotAppleIdLocked lock.
+    """
+    if result_stage(result) != 'complete':
+        return False
+    if result.get('password_verified') is True:
+        return False
+    try:
+        return int(result.get('apple_ec')) == EC_COMPLETE_SUSPICIOUS
+    except (TypeError, ValueError):
+        return False
+
+
+def attempt_debug_record(result, attempt, retry_type=None, retry_reason='',
+                         elapsed_ms=None):
+    """Return one bounded, credential-free GSA attempt summary for the UI."""
+    result = result if isinstance(result, dict) else {}
+    stage = result_stage(result) or str(result.get('stage') or '')[:24]
+    events = result.get('gsa_au_events')
+    events = events if isinstance(events, list) else []
+    event = next((item for item in reversed(events)
+                  if isinstance(item, dict) and item.get('stage') == stage), None)
+    if event is None:
+        event = next((item for item in reversed(events)
+                      if isinstance(item, dict)), {})
+
+    def integer(value):
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    http = integer(result.get('http'))
+    if http is None:
+        http = integer(event.get('http'))
+    ec = integer(result.get('apple_ec'))
+    if ec is None:
+        ec = integer(event.get('ec'))
+    hsc = integer(event.get('hsc'))
+    au_state = str(event.get('state') or result.get('gsa_au_state') or '')[:24]
+    au = event.get('au') if isinstance(event.get('au'), str) else result.get('gsa_au')
+    au = au[:128] if isinstance(au, str) else None
+    status = str(result.get('status') or '')[:32]
+    retry_name = str(retry_type or '')[:32]
+    reason = str(retry_reason or result.get('kind') or status)[:96]
+    timeout_like = bool(
+        retry_name in (RETRY_HTTP0, RETRY_5XX, RETRY_TIMEOUT)
+        or status == 'timeout' or http == 0 or http in (500, 502, 503, 504))
+    item = {
+        'attempt': max(1, int(attempt or 1)), 'stage': stage,
+        'status': status, 'http': http, 'ec': ec, 'hsc': hsc,
+        'au_state': au_state, 'au': au, 'retry_kind': retry_name,
+        'retry_reason': reason, 'timeout_like': timeout_like,
+    }
+    if isinstance(elapsed_ms, (int, float)):
+        item['elapsed_ms'] = round(float(elapsed_ms), 1)
+    return item
+
+
 def refine_status(result, bucket):
     """在 result_bucket 之上补一个明确的分类：-23782 = 需要真机。"""
     from fastcheck.status import verified_spd_bucket, explicit_au_bucket
     spd_bucket = verified_spd_bucket(result)
     if spd_bucket is not None:
         return spd_bucket
+    if (bucket == 'suspicious'
+            or result.get('retry_exhausted') == 'complete_ec_-20970'):
+        return 'suspicious'
     au_bucket = explicit_au_bucket(result)
     if au_bucket is not None:
         return au_bucket
@@ -832,6 +934,12 @@ def retry_kind(result, bucket):
       RETRY_DEVICE                            → 删除当前设备并重新注册
       RETRY_NONE                              → 结果明确，不重试
     """
+    # complete/-20970 is not treated like init/iForgotAppleIdLocked.  It has
+    # already passed init, has no verified M2, and is allowed the same IP
+    # rotation budget as a timeout before becoming a suspicious final result.
+    if (bucket not in ('valid', 'need_2fa')
+            and suspicious_complete_result(result)):
+        return RETRY_TIMEOUT, 'complete_ec=-20970'
     if bucket in ('wrong_password', 'locked', 'security_lock', 'not_active',
                   'not_found', 'valid', 'need_2fa', 'need_mac'):
         return RETRY_NONE, ''                    # 明确结论，重试没意义
@@ -862,7 +970,12 @@ def retry_kind(result, bucket):
 
 
 def finalize_retry_exhausted(result):
-    """Keep legacy account-information rows in the explicit not-found bucket."""
+    """Convert exhausted ambiguous responses into durable final categories."""
+    if suspicious_complete_result(result):
+        result['suspicious_original_status'] = str(result.get('status') or '')
+        result['retry_exhausted'] = 'complete_ec_-20970'
+        result['status'] = 'suspicious'
+        return result
     from fastcheck.status import account_information_incorrect
     if account_information_incorrect(result):
         result['retry_exhausted'] = 'account_information_incorrect'
@@ -2269,6 +2382,7 @@ def main():
                 # deferred Web check must not consume another GSA attempt.
                 retry_reason = str(context.get('retry_reason') or '')
                 attempt_ms = list(context.get('attempt_ms') or [])
+                attempt_details = list(context.get('attempt_details') or [])[-15:]
                 device_consumed = bool(context.get('device_consumed'))
                 device_meta = dict(context.get('device_meta') or {})
                 ip_wait_none = False             # 重试里是否因为「等不到 IP」而中断
@@ -2301,6 +2415,9 @@ def main():
                         attempt_ms.append(round((time.perf_counter() - _a0) * 1000, 1))
                         probe_status = refine_status(result, result_bucket(result))
                         kind, why = retry_kind(result, probe_status)
+                        attempt_details.append(attempt_debug_record(
+                            result, attempts, kind, why,
+                            attempt_ms[-1] if attempt_ms else None))
                         if kind == RETRY_DEVICE:
                             retire_current_device()
                         if kind is not None:
@@ -2317,6 +2434,7 @@ def main():
                                 'retry_phase': 'gsa', 'attempts': attempts,
                                 'retry_reason': retry_reason,
                                 'attempt_ms': attempt_ms,
+                                'attempt_details': attempt_details,
                                 'retry_ip_ms': retry_ip_ms,
                                 'proxy_entries': proxy_entries,
                                 'started_at': t0,
@@ -2333,7 +2451,14 @@ def main():
                     except Exception as exc:                        # noqa: BLE001
                         otp_ms = chk_ms = 0.0
                         otp_cpu = chk_cpu = 0.0
+                        if gsa_started:
+                            attempt_ms.append(round(
+                                (time.perf_counter() - _a0) * 1000, 1))
                         result = local_exception_result(exc)
+                        failure_kind, failure_why = retry_kind(result, 'timeout')
+                        attempt_details.append(attempt_debug_record(
+                            result, attempts, failure_kind, failure_why,
+                            attempt_ms[-1] if attempt_ms else None))
                         # 本地链路异常也进同一个 3 秒延迟队列；任意空闲
                         # 线程都可接手，当前线程立即去领其他账号。
                         if (result.get('status') == 'timeout'
@@ -2349,6 +2474,7 @@ def main():
                                 'retry_phase': 'gsa', 'attempts': attempts,
                                 'retry_reason': retry_reason,
                                 'attempt_ms': attempt_ms,
+                                'attempt_details': attempt_details,
                                 'retry_ip_ms': retry_ip_ms,
                                 'proxy_entries': proxy_entries,
                                 'started_at': t0,
@@ -2454,6 +2580,7 @@ def main():
                                 'attempts': attempts,
                                 'retry_reason': retry_reason,
                                 'attempt_ms': attempt_ms,
+                                'attempt_details': attempt_details,
                                 'retry_ip_ms': retry_ip_ms,
                                 'proxy_entries': proxy_entries,
                                 'started_at': t0,
@@ -2531,6 +2658,7 @@ def main():
                        'thread_cpu_ms': round(thread_cpu, 2),
                        'attempts': attempts, 'retry_reason': retry_reason,
                        'attempt_ms': attempt_ms,
+                       'attempt_details': attempt_details,
                        'retry_ip_ms': retry_ip_ms, 'ip_wait_none': ip_wait_none,
                        'proxy_entries': proxy_entries,
                        'proxy_changed': proxy_changed,

@@ -72,6 +72,7 @@ EXPORT_STATUS_LABELS = {
     'all': '全部', 'valid': '密码正确',
     'wrong_password': '密码错误', 'locked': '已锁定',
     'security_lock': '安全锁定', 'not_active': '未激活',
+    'suspicious': '可疑',
     'need_2fa': '双重验证', 'not_found': '不存在',
     'timeout': '超时', 'other': '其他',
     'duplicate_skipped': '同邮箱已跳过',
@@ -79,7 +80,7 @@ EXPORT_STATUS_LABELS = {
 }
 # 导出用的稳定分类顺序：先业务结论，再异常，最后未判定。
 EXPORT_STATUS_ORDER = (
-    'valid', 'wrong_password', 'locked', 'security_lock', 'not_active',
+    'valid', 'wrong_password', 'locked', 'security_lock', 'not_active', 'suspicious',
     'need_2fa', 'need_mac', 'not_found', 'timeout', 'duplicate_skipped',
     'undetermined', 'error',
 )
@@ -4406,6 +4407,7 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
           <div class="stat"><div class="k">密码错误</div><div class="v v-red" id="sWrong">0</div></div>
           <div class="stat"><div class="k">锁定</div><div class="v v-amber" id="sLock">0</div></div>
           <div class="stat"><div class="k">未激活</div><div class="v v-amber" id="sInactive">0</div></div>
+          <div class="stat"><div class="k">可疑</div><div class="v v-amber" id="sSuspicious">0</div></div>
           <div class="stat"><div class="k">双重验证</div><div class="v" id="s2fa">0</div></div>
           <div class="stat"><div class="k">不存在</div><div class="v" id="sNF">0</div></div>
           <div class="stat"><div class="k">超时</div><div class="v v-gray" id="sTO">0</div></div>
@@ -4460,6 +4462,7 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
             <option value="wrong_password">密码错误</option>
             <option value="locked">锁定</option>
             <option value="not_active">未激活</option>
+            <option value="suspicious">可疑</option>
             <option value="need_2fa">双重验证</option>
             <option value="not_found">不存在</option>
             <option value="timeout">超时</option>
@@ -4489,7 +4492,7 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
             <th style="width:90px">系统版本</th><th style="width:82px">设备ID</th>
             <th style="width:72px">使用</th><th style="width:90px">阶段</th><th style="width:220px">AU</th><th style="width:70px">HTTP</th>
             <th style="width:80px">业务码</th><th style="width:190px">Web复核</th>
-            <th>原因（编号/诊断原文）</th><th style="width:260px">超时详情</th>
+            <th>原因（编号/诊断原文）</th><th style="width:110px">详情</th>
           </tr></thead>
           <tbody id="rows"><tr><td colspan="17" style="text-align:center;color:#9ca3af;padding:24px">
             还没有结果</td></tr></tbody>
@@ -4556,18 +4559,25 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
   <div class="history-dialog timeout-dialog" role="dialog" aria-modal="true"
        aria-labelledby="timeoutTitle">
     <div class="history-head">
-      <div><b id="timeoutTitle">超时重试详情</b><div class="hint">只展示该账号实际记录的重试与代理入口</div></div>
+      <div><b id="timeoutTitle">请求详情</b><div class="hint">逐次显示 GSA 阶段、EC、HSC、AU、超时和换 IP 原因</div></div>
       <button class="btn ghost" id="closeTimeoutDetail" type="button">关闭</button>
     </div>
     <div class="timeout-body">
       <div class="timeout-account" id="timeoutAccount">--</div>
       <div class="timeout-grid">
         <div class="timeout-stat"><div class="k">结果</div><div class="v" id="timeoutResult">--</div></div>
+        <div class="timeout-stat"><div class="k">最终阶段</div><div class="v" id="timeoutStage">--</div></div>
+        <div class="timeout-stat"><div class="k">EC / HSC</div><div class="v" id="timeoutCodes">--</div></div>
+        <div class="timeout-stat"><div class="k">AU</div><div class="v" id="timeoutAu">--</div></div>
         <div class="timeout-stat"><div class="k">重试原因</div><div class="v" id="timeoutReason">--</div></div>
         <div class="timeout-stat"><div class="k">入口变化</div><div class="v" id="timeoutChange">--</div></div>
         <div class="timeout-stat"><div class="k">重试次数</div><div class="v" id="timeoutAttempts">--</div></div>
         <div class="timeout-stat"><div class="k">取入口耗时</div><div class="v" id="timeoutWaits">--</div></div>
         <div class="timeout-stat"><div class="k">最终原因</div><div class="v" id="timeoutMessage">--</div></div>
+      </div>
+      <div>
+        <div class="timeout-route-title">逐次 GSA 请求</div>
+        <ol class="timeout-route" id="timeoutAttemptTrace"></ol>
       </div>
       <div>
         <div class="timeout-route-title">代理入口链</div>
@@ -4604,9 +4614,9 @@ const OTHER_RESULT_STATUSES = __OTHER_RESULT_STATUSES__;
 const cls = s => !s ? 'b-gray'
   : ['valid'].includes(s) ? 'b-green'
   : ['wrong_password','not_found'].includes(s) ? 'b-red'
-  : ['locked','security_lock','not_active','need_2fa','need_mac'].includes(s) ? 'b-amber'
+  : ['locked','security_lock','not_active','suspicious','need_2fa','need_mac'].includes(s) ? 'b-amber'
   : ['timeout'].includes(s) ? 'b-gray' : 'b-blue';
-const statusLabel = s => ({valid:'密码正确',not_active:'未激活',
+const statusLabel = s => ({valid:'密码正确',not_active:'未激活',suspicious:'可疑',
   duplicate_skipped:'同邮箱已成功，自动跳过'})[s] || s;
 const webStatusLabel = s => ({
   valid:'密码正确',
@@ -5730,6 +5740,7 @@ async function tick(){
   setStat('sValid', by.valid);
   setStat('sWrong', by.wrong_password); setStat('sLock', by.locked);
   setStat('sInactive', by.not_active);
+  setStat('sSuspicious', by.suspicious);
   setStat('s2fa', by.need_2fa); setStat('sNF', by.not_found);
   setStat('sTO', by.timeout);
   setStat('sOther', OTHER_RESULT_STATUSES.reduce(
@@ -5945,20 +5956,19 @@ function rowHtml(r, idx){
     <td style="color:#6b7280;font-size:11.5px;max-width:340px;overflow:hidden;
         text-overflow:ellipsis" title="${esc(r.detail||'')}">
       ${esc(String(r.detail||'--').slice(0,64))}</td>
-    <td style="color:#6b7280;font-size:11.5px;max-width:300px;overflow:hidden"
-        ${st === 'timeout' ? ` title="${esc(timeoutDetailText(r, true))}"` : ''}>
-      ${st === 'timeout' ? `<div class="timeout-detail-cell">
-        <span class="summary">${esc(timeoutDetailText(r, false))}</span>
-        <button type="button" class="timeout-detail-btn"
-          data-timeout-detail="${esc(encodeURIComponent(JSON.stringify(timeoutDetailPayload(r))))}">详情</button>
-      </div>` : ''}</td>
+    <td><button type="button" class="timeout-detail-btn"
+      data-timeout-detail="${esc(encodeURIComponent(JSON.stringify(timeoutDetailPayload(r))))}">详情</button></td>
   </tr>`;
 }
 
 function timeoutDetailPayload(r){
   return {
     email:String(r.email||''), status:String(r.status||''),
-    http:r.http ?? null, attempts:Number(r.attempts||1),
+    stage:String(r.stage||''), http:r.http ?? null, ec:r.ec ?? null,
+    gsa_au_state:String(r.gsa_au_state||''), gsa_au:r.gsa_au ?? null,
+    gsa_au_events:Array.isArray(r.gsa_au_events) ? r.gsa_au_events : [],
+    attempt_details:Array.isArray(r.attempt_details) ? r.attempt_details : [],
+    attempts:Number(r.attempts||1),
     retry_reason:String(r.retry_reason||''), detail:String(r.detail||''),
     proxy_changed:Boolean(r.proxy_changed),
     proxy_change_count:Number(r.proxy_change_count||0),
@@ -5969,7 +5979,8 @@ function timeoutDetailPayload(r){
 }
 
 function timeoutDetailText(r, full){
-  if((r.status || '') !== 'timeout') return '';
+  const details = Array.isArray(r.attempt_details) ? r.attempt_details : [];
+  const timeoutCount = details.filter(item=>item && item.timeout_like).length;
   const entries = Array.isArray(r.proxy_entries)
     ? r.proxy_entries.map(String).filter(Boolean) : [];
   const retries = Math.max(0, Number(r.attempts || 1) - 1);
@@ -5977,6 +5988,7 @@ function timeoutDetailText(r, full){
   const acquired = Math.max(0, entries.length - 1);
   const waits = Array.isArray(r.retry_ip_ms) ? r.retry_ip_ms : [];
   const parts = [];
+  if(timeoutCount) parts.push(`超时/换IP ${timeoutCount} 次`);
   if(changeCount > 0 || r.proxy_changed){
     parts.push(`已换入口 ${changeCount || 1} 次`);
   }else if(acquired > 0){
@@ -6001,17 +6013,50 @@ function openTimeoutDetail(r){
   const entries = Array.isArray(r.proxy_entries) ? r.proxy_entries : [];
   const waits = Array.isArray(r.retry_ip_ms) ? r.retry_ip_ms : [];
   const retries = Math.max(0, Number(r.attempts||1)-1);
+  const events = Array.isArray(r.gsa_au_events) ? r.gsa_au_events : [];
+  const details = Array.isArray(r.attempt_details) ? r.attempt_details : [];
+  const stage = String(r.stage||'');
+  const finalEvent = [...events].reverse().find(item=>item && item.stage===stage)
+    || [...events].reverse().find(item=>item) || {};
+  const ec = r.ec ?? finalEvent.ec ?? null;
+  const hsc = finalEvent.hsc ?? null;
+  const auState = String(r.gsa_au_state || finalEvent.state || '');
+  const auValue = r.gsa_au ?? finalEvent.au ?? null;
+  const timeoutCount = details.filter(item=>item && item.timeout_like).length;
+  const timeoutCountText = details.length ? String(timeoutCount)
+    : (r.status === 'timeout' ? '旧记录未保存' : '0');
   $('timeoutAccount').textContent = r.email || '--';
   $('timeoutResult').textContent = `HTTP ${r.http ?? '--'} · ${r.status || 'timeout'}`;
+  $('timeoutStage').textContent = stage || '--';
+  $('timeoutCodes').textContent = `EC ${ec ?? '--'} / HSC ${hsc ?? '--'}`;
+  $('timeoutAu').textContent = auLabel(auState, auValue);
   $('timeoutReason').textContent = r.retry_reason || '--';
   $('timeoutChange').textContent = r.proxy_change_count > 0 || r.proxy_changed
     ? `已换入口 ${r.proxy_change_count || 1} 次`
     : entries.length > 1 ? `已重取 ${entries.length-1} 次，入口未变`
     : r.ip_wait_none ? '未取到新入口' : '未触发换入口';
-  $('timeoutAttempts').textContent = `${retries} 次（共 ${r.attempts || 1} 次请求）`;
+  $('timeoutAttempts').textContent = `${retries} 次（共 ${r.attempts || 1} 次请求；超时/换IP ${timeoutCountText}）`;
   $('timeoutWaits').textContent = waits.length
     ? waits.map(v=>Math.round(Number(v)||0)+'ms').join(' / ') : '--';
   $('timeoutMessage').textContent = r.detail || '--';
+  const trace = details.length ? details : [{
+    attempt:Number(r.attempts||1), stage, status:r.status,
+    http:r.http, ec, hsc, au_state:auState, au:auValue,
+    retry_reason:r.retry_reason, timeout_like:(r.status==='timeout')
+  }];
+  $('timeoutAttemptTrace').innerHTML = trace.map((item,index)=>{
+    const label = Number(item.attempt||index+1);
+    const au = auLabel(String(item.au_state||''), item.au);
+    const bits = [
+      item.stage||'--', `HTTP ${item.http ?? '--'}`,
+      `EC ${item.ec ?? '--'}`, `HSC ${item.hsc ?? '--'}`,
+      `AU ${au}`, item.status||'--'
+    ];
+    if(item.timeout_like) bits.push('超时/换IP');
+    if(item.retry_reason) bits.push(String(item.retry_reason));
+    if(item.elapsed_ms != null) bits.push(`${Math.round(Number(item.elapsed_ms)||0)}ms`);
+    return `<li><span class="step">${esc(label)}</span><span>${esc(bits.join(' · '))}</span></li>`;
+  }).join('');
   $('timeoutRoute').innerHTML = entries.length
     ? entries.map((entry,index)=>`<li><span class="step">${index+1}</span><span>${esc(entry)}</span></li>`).join('')
     : '<li><span class="step">–</span><span>没有记录到代理入口</span></li>';
