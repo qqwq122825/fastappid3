@@ -58,7 +58,7 @@ TASK_HISTORY_DIR = os.path.join(HERE, 'data', 'task-history')
 TASK_RUNS_DIR = os.path.join(HERE, 'data', 'tasks')
 DEVICE_ROOT = os.path.join(HERE, 'data', 'devices-macos14-4-1-macosx')
 DEVICE_ORIGIN = 'https://new.ani.sidestore.io'
-APP_VERSION = '2026.12.03.8.30'
+APP_VERSION = '2026.12.03.8.30.7'
 LOCAL_FILE_ACCESS = os.environ.get('GSA_LOCAL_FILE_ACCESS', '').strip().lower() in (
     '1', 'true', 'yes', 'on')
 MAX_UPLOAD_GB = MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)
@@ -146,6 +146,50 @@ def _iter_ledger_export_rows(descriptor, want):
         reader.close()
 
 
+def _iter_ledger_export_accounts(descriptor, want):
+    """Read only email/password in SQLite instead of decoding the full payload.
+
+    Result payloads contain diagnostic/device traces and can be many times larger
+    than the original account file.  SQLite JSON1 extracts the one private field
+    in native code; old runtimes without JSON1 retain the compatible row path.
+    """
+    import sqlite3
+    from pathlib import Path
+    kind, ledger_path = descriptor
+    status_sql, params = _status_sql(want)
+    reader = sqlite3.connect(
+        Path(ledger_path).resolve().as_uri() + '?mode=ro', uri=True, timeout=1)
+    try:
+        try:
+            reader.execute("SELECT json_extract('{\"p\":\"ok\"}','$.p')").fetchone()
+        except sqlite3.DatabaseError:
+            reader.close()
+            for row in _iter_ledger_export_rows(descriptor, want):
+                yield (str(row.get('email') or ''),
+                       str(row.get('password') or ''))
+            return
+        if kind == 'byte':
+            sql = (
+                "SELECT email,CASE WHEN json_valid(payload) "
+                "THEN json_extract(payload,'$.password') END "
+                "FROM byte_terminal WHERE kind='valid'" + status_sql +
+                ' ORDER BY line_start')
+        else:
+            sql = (
+                "SELECT CASE WHEN json_valid(payload) "
+                "THEN json_extract(payload,'$.email') END,"
+                "CASE WHEN json_valid(payload) "
+                "THEN json_extract(payload,'$.password') END "
+                "FROM results WHERE 1=1" + status_sql + ' ORDER BY row_id')
+        for email, password in reader.execute(sql, list(params)):
+            yield (str(email or ''), str(password or ''))
+    finally:
+        try:
+            reader.close()
+        except sqlite3.Error:
+            pass
+
+
 def _ledger_status_names(descriptor):
     """返回一个账本里实际存在的分类集合。"""
     import sqlite3
@@ -184,8 +228,12 @@ def _export_categories(descriptors, want):
 
 def _export_account_line(row):
     """一行 账号----密码；缺账号或缺密码的行不出现在账号导出里。"""
-    email = str(row.get('email') or '').strip()
-    password = str(row.get('password') or '')
+    return _export_account_values(row.get('email'), row.get('password'))
+
+
+def _export_account_values(email, password):
+    email = str(email or '').strip()
+    password = str(password or '')
     if not email or not password:
         return None
     return email + '----' + password + '\n'
@@ -334,8 +382,39 @@ def mask_api(url):
                   r'\1***', masked)
 
 
-def save_api(url):
-    path = os.path.join(HERE, 'secrets.json')
+def _proxy_config_paths():
+    """Return durable proxy config paths, global first and legacy last.
+
+    Windows offline directories are routinely replaced during upgrades, so
+    the credential must not live only beside ``web.py``.  ProgramData is the
+    machine-global location; LocalAppData is a writable fallback for a
+    non-administrator account.  GSA_CONFIG_DIR remains an explicit deployment
+    override.  Non-Windows development keeps the historical local path.
+    """
+    roots = []
+    override = os.environ.get('GSA_CONFIG_DIR', '').strip()
+    if override:
+        roots.append(os.path.abspath(os.path.expandvars(os.path.expanduser(override))))
+    if IS_WINDOWS:
+        roots.append(os.path.join(
+            os.environ.get('PROGRAMDATA') or r'C:\ProgramData', 'IDChecker'))
+        local = os.environ.get('LOCALAPPDATA', '').strip()
+        if local:
+            roots.append(os.path.join(local, 'IDChecker'))
+    else:
+        roots.append(HERE)
+    paths = []
+    for root in roots:
+        path = os.path.abspath(os.path.join(root, 'secrets.json'))
+        if path not in paths:
+            paths.append(path)
+    legacy = os.path.abspath(os.path.join(HERE, 'secrets.json'))
+    if legacy not in paths:
+        paths.append(legacy)
+    return paths
+
+
+def _write_global_config(path, updates):
     try:
         with open(path, encoding='utf-8') as handle:
             data = json.load(handle)
@@ -346,7 +425,7 @@ def save_api(url):
             f'secrets.json 格式错误（第 {exc.lineno} 行第 {exc.colno} 列），原文件未修改') from exc
     if not isinstance(data, dict):
         raise ValueError('secrets.json 顶层必须是 JSON 对象，原文件未修改')
-    data['proxy_api'] = url
+    data.update(dict(updates or {}))
     tmp = path + '.tmp'
     descriptor = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
@@ -355,6 +434,88 @@ def save_api(url):
         os.fsync(handle.fileno())
     os.replace(tmp, path)
     os.chmod(path, 0o600)
+    return path
+
+
+def _write_proxy_api(path, url):
+    return _write_global_config(path, {'proxy_api': url})
+
+
+def _save_global_config(updates):
+    errors = []
+    for path in _proxy_config_paths():
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            return _write_global_config(path, updates)
+        except ValueError:
+            raise
+        except OSError as exc:
+            errors.append(exc)
+    if errors:
+        raise errors[-1]
+    raise OSError('没有可写的全局配置目录')
+
+
+def save_api(url):
+    """Save the proxy API outside a replaceable Windows package directory."""
+    return _save_global_config({'proxy_api': url})
+
+
+GLOBAL_TASK_DEFAULTS = {
+    'total_concurrency': 800, 'core_count': 8,
+    'per_ip': 6, 'ip_ttl': 50, 'otp_reuse': 15, 'retry': 2,
+    'timeout': 20, 'device_max_uses': 100,
+    'verify_web': False, 'anisette_proxy': False, 'debug_mode': False,
+}
+GLOBAL_TASK_RANGES = {
+    'total_concurrency': (1, 16000), 'core_count': (1, 64),
+    'per_ip': (1, 50), 'ip_ttl': (10, 600), 'otp_reuse': (0, 50),
+    'retry': (0, 5), 'timeout': (3, 120),
+    'device_max_uses': (0, 100000),
+}
+
+
+def _normalize_global_task_settings(value):
+    value = value if isinstance(value, dict) else {}
+    result = dict(GLOBAL_TASK_DEFAULTS)
+    for key, (low, high) in GLOBAL_TASK_RANGES.items():
+        try:
+            number = int(value.get(key, result[key]))
+        except (TypeError, ValueError):
+            number = result[key]
+        result[key] = max(low, min(high, number))
+    for key in ('verify_web', 'anisette_proxy', 'debug_mode'):
+        raw = value.get(key, result[key])
+        result[key] = raw if isinstance(raw, bool) else str(raw).lower() in (
+            '1', 'true', 'yes', 'on')
+    return result
+
+
+def global_task_settings(with_path=False):
+    paths = _proxy_config_paths()
+    for path in paths:
+        try:
+            with open(path, encoding='utf-8') as handle:
+                value = json.load(handle).get('task_defaults')
+            if isinstance(value, dict):
+                settings = _normalize_global_task_settings(value)
+                storage = path
+                if IS_WINDOWS and path != paths[0]:
+                    try:
+                        storage = _save_global_config({'task_defaults': settings})
+                    except (OSError, ValueError):
+                        storage = path
+                return (settings, storage) if with_path else settings
+        except (OSError, ValueError, AttributeError):
+            continue
+    settings = dict(GLOBAL_TASK_DEFAULTS)
+    return (settings, paths[0]) if with_path else settings
+
+
+def save_global_task_settings(value):
+    settings = _normalize_global_task_settings(value)
+    storage = _save_global_config({'task_defaults': settings})
+    return settings, storage
 
 
 def validate_proxy_api(url, timeout=8.0):
@@ -388,22 +549,34 @@ def command_for_log(cmd):
     return shlex.join(safe)
 
 
-def proxy_api():
-    """凭据不进源码：环境变量优先，其次 secrets.json / conf.json。"""
+def proxy_api(with_path=False):
+    """凭据不进源码：环境变量优先，其次全局和旧版配置文件。"""
     import os as _os
     env = _os.environ.get('GSA_PROXY_API')
     if env:
-        return env
-    for name in ('secrets.json', 'conf.json'):
-        path = _os.path.join(HERE, name)
+        return (env, '环境变量 GSA_PROXY_API') if with_path else env
+    paths = _proxy_config_paths()
+    legacy_conf = _os.path.abspath(_os.path.join(HERE, 'conf.json'))
+    if legacy_conf not in paths:
+        paths.append(legacy_conf)
+    for path in paths:
         try:
             with open(path, encoding='utf-8') as handle:
                 value = json.load(handle).get('proxy_api')
             if isinstance(value, str) and '{num}' in value:
-                return value
+                storage = path
+                if IS_WINDOWS and path != paths[0]:
+                    # One successful read of an old package-local credential
+                    # promotes it before that replaceable directory is deleted.
+                    try:
+                        storage = save_api(value)
+                    except (OSError, ValueError):
+                        storage = path
+                return (value, storage) if with_path else value
         except (OSError, ValueError):
             continue
-    return ''
+    empty_path = _proxy_config_paths()[0]
+    return ('', empty_path) if with_path else ''
 PYTHON = venv_python(HERE)
 MAX_THREADS = 2000
 
@@ -465,7 +638,7 @@ def _byte_stream_info(path):
         'path': os.path.realpath(path), 'name': os.path.basename(path),
         'size': int(stat.st_size), 'total': 0, 'valid_total': 0,
         'format_error': 0, 'source_state': 'ready', 'byte_stream': True,
-        'summary': '后台正在解析精确总数；可立即开始流式验证',
+        'summary': '文件已就绪；点击开始后边读取边验证',
     }
     return info
 
@@ -576,6 +749,7 @@ def select_account_file(file_id):
     """Select one cached upload for the next run and persist that choice."""
     if is_running():
         return {'error': '任务运行中，请停止后再切换账号文件'}
+    archived_task_id = _archive_current_task_before_source_switch()
     path = _resolve_account_file_id(file_id)
     if not path:
         return {'error': '历史账号文件不存在或已被移除'}
@@ -584,7 +758,8 @@ def select_account_file(file_id):
     STATE['take_pending'] = False
     _remember_accounts(path)
     info = dict(analyse_accounts(path, wait=False))
-    info.update(selected=True, file_id=_account_file_id(path))
+    info.update(selected=True, file_id=_account_file_id(path),
+                reset_task_view=True, archived_task_id=archived_task_id)
     return info
 
 
@@ -602,15 +777,17 @@ def select_local_account_path(path):
         return {'error': f'本地文件不存在: {real}'}
     if os.path.getsize(real) > MAX_UPLOAD_BYTES:
         return {'error': f'本地文件过大（上限 {MAX_UPLOAD_GB}GB）'}
+    archived_task_id = _archive_current_task_before_source_switch()
     STATE['accounts'] = real
     STATE['pending_accounts'] = None
     STATE['take_pending'] = False
     _remember_accounts(real)
     info = dict(analyse_accounts(real, wait=False))
-    info['summary'] = ('已开始后台顺序解析；可立即点击开始验证'
+    info['summary'] = ('文件已就绪；点击开始后边读取边验证'
                        if info.get('preparing') else
-                       '已生成稀疏下标索引；原文件未复制')
-    info.update(selected=True, file_id='__local__', local_path=True)
+                       '文件已就绪；原文件未复制')
+    info.update(selected=True, file_id='__local__', local_path=True,
+                reset_task_view=True, archived_task_id=archived_task_id)
     return info
 
 
@@ -766,7 +943,7 @@ def _cancel_source_preparation(path):
 
 
 def analyse_accounts(path, progress=None, wait=True):
-    """Reuse the one published preparation result; never rescan in this layer."""
+    """Reuse a published index, but never start a scan for nonblocking UI reads."""
     if not path or not os.path.exists(path):
         return {'error': f'文件不存在: {path}', 'path': path}
     real = os.path.realpath(path)
@@ -787,7 +964,10 @@ def analyse_accounts(path, progress=None, wait=True):
             is_running() and os.path.realpath(STATE.get('accounts') or '') == real
             and bool(STATE.get('byte_stream')))
         if not running_byte_stream:
-            _ensure_source_preparation(real)
+            # Upload/selection only makes the source ready.  Full-file reading
+            # starts with validation, where each worker process owns a bounded
+            # 10k record queue.  This avoids a second reader before Start.
+            return _byte_stream_info(real)
         state = _SOURCE_PREPARATION.progress(real) or {}
         partial_valid = int(state.get('valid_total') or 0)
         partial_bad = int(state.get('format_errors') or 0)
@@ -1965,6 +2145,35 @@ def _sync_task_history(live):
         _TASK_HISTORY_CACHE.update(task_id=task_id, signature=signature, written_at=now)
 
 
+def _archive_current_task_before_source_switch():
+    """Flush the stopped task to history before a new source owns the page."""
+    if is_running():
+        return ''
+    task_id = _task_id_from_output(STATE.get('run_out'))
+    if not task_id:
+        return ''
+    try:
+        _sync_task_history(_live_state_uncached())
+    except (OSError, TypeError, ValueError):
+        # The source selection itself remains usable.  The ordinary live poll
+        # retries history synchronization, so a transient metadata error does
+        # not block the operator from choosing the next input file.
+        return ''
+    return task_id
+
+
+def _source_waiting_for_new_task():
+    """Whether the selected source differs from the last archived task."""
+    if is_running():
+        return False
+    task_id = _task_id_from_output(STATE.get('run_out'))
+    record = _read_task_history_record(task_id) if task_id else None
+    previous = _persistent_account_path((record or {}).get('accounts'))
+    selected = _persistent_account_path(STATE.get('accounts'))
+    return bool(previous and selected and
+                os.path.realpath(previous) != os.path.realpath(selected))
+
+
 def task_history(page=1, limit=20, query=''):
     """List compact task records; legacy run files are discovered without scanning rows."""
     import glob
@@ -2525,9 +2734,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         # Once validation starts, byte shards discover the exact total while
         # reading.  Stop the redundant full-file pre-scan so Windows startup
         # is not competing with a second reader for the same large file.
-        known = _SOURCE_PREPARATION.progress(accounts) or {}
-        account_total = (max(0, int(known.get('valid_total') or 0))
-                         if start_line == 1 else 0)
+        account_total = 0
         _cancel_source_preparation(accounts)
     else:
         account_info = analyse_accounts(accounts, wait=False)
@@ -2638,7 +2845,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
                '--success-registry', success_registry]
         api = proxy_api()
         if not api:
-            return {'error': '没有代理接口：请设置环境变量 GSA_PROXY_API 或写 secrets.json'}
+            return {'error': '没有代理接口：请在页面保存接口，或设置环境变量 GSA_PROXY_API'}
         cmd += ['--api', api]
         if verify_web:
             cmd.append('--verify-web')
@@ -2669,7 +2876,7 @@ def start_job(accounts, threads, limit, processes=1, verify_web=False,
         cmd += ['--limit', str(limit)]
         api = proxy_api()
         if not api:
-            return {'error': '没有代理接口：请设置环境变量 GSA_PROXY_API 或写 secrets.json'}
+            return {'error': '没有代理接口：请在页面保存接口，或设置环境变量 GSA_PROXY_API'}
         cmd += ['--api', api]
         if verify_web:
             cmd.append('--verify-web')
@@ -2993,21 +3200,26 @@ _UPLOAD_WORKERS_LOCK = threading.Lock()
 
 def _finish_uploaded_path(path, progress=None):
     """Select a safe completed upload and schedule its reusable index asynchronously."""
+    archived_task_id = ''
+    reset_task_view = False
     with _LOCK:
         if is_running():
             STATE['pending_accounts'] = path
             STATE['take_pending'] = True
         else:
+            archived_task_id = _archive_current_task_before_source_switch()
             STATE['accounts'] = path
             STATE['pending_accounts'] = None
             STATE['take_pending'] = False
+            reset_task_view = True
         _remember_accounts(path)
         _ACCOUNT_CACHE.clear()
     info = dict(analyse_accounts(path, progress=progress, wait=False))
     counts = source_counts(path)
     if counts:
         info['upload_counts'] = counts
-    info['uploaded'] = True
+    info.update(uploaded=True, reset_task_view=reset_task_view,
+                archived_task_id=archived_task_id)
     return info
 
 
@@ -3193,10 +3405,14 @@ class Handler(BaseHTTPRequestHandler):
             fmt = (q.get('fmt') or ['txt'])[0]
             return self._export(want, fmt, (q.get('task_id') or [''])[0])
         if self.path.startswith('/api/api-config'):
-            current = proxy_api()
+            current, storage = proxy_api(with_path=True)
+            defaults, defaults_storage = global_task_settings(with_path=True)
             return self._json({'api': mask_api(current),
                                'has_num': '{num}' in (current or ''),
-                               'configured': bool(current)})
+                               'configured': bool(current),
+                               'storage': storage,
+                               'task_defaults': defaults,
+                               'task_defaults_storage': defaults_storage})
         if self.path.startswith('/api/live'):
             return self._json(read_live())
         if self.path.startswith('/api/diagnostics/download'):
@@ -3225,7 +3441,10 @@ class Handler(BaseHTTPRequestHandler):
                 })
             if not _path_allowed(target):
                 return self._json({'error': '只允许读取当前任务文件或 uploads 目录下的文件'})
-            info = analyse_accounts(target, wait=False)
+            info = dict(analyse_accounts(target, wait=False))
+            if (os.path.realpath(target) == os.path.realpath(STATE['accounts'])
+                    and _source_waiting_for_new_task()):
+                info['reset_task_view'] = True
             return self._json(info)
         if self.path.startswith('/api/account-files'):
             return self._json(account_file_history())
@@ -3460,6 +3679,10 @@ class Handler(BaseHTTPRequestHandler):
             for item in descriptors:
                 yield from _iter_ledger_export_rows(item, status)
 
+        def _account_rows(status):
+            for item in descriptors:
+                yield from _iter_ledger_export_accounts(item, status)
+
         body = None
         payload_kind = 'txt'
         label_status = want
@@ -3475,28 +3698,29 @@ class Handler(BaseHTTPRequestHandler):
                     for row in _rows(want):
                         writer.writerow(_export_detail_cells(row))
                         written += 1
-                    output.flush(); os.fsync(output.fileno())
             else:
                 parts = []
                 for status in _export_categories(descriptors, want):
                     part = _spool('.txt')
                     lines = 0
                     with open(part, 'w', encoding='utf-8', newline='') as output:
-                        for row in _rows(status):
-                            line = _export_account_line(row)
+                        for email, password in _account_rows(status):
+                            line = _export_account_values(email, password)
                             if line is None:
                                 skipped += 1
                                 continue
                             output.write(line)
                             lines += 1
-                        output.flush(); os.fsync(output.fileno())
                     written += lines
                     if lines:
                         parts.append((status, part, lines))
                 if len(parts) > 1:
                     body = _spool('.zip')
+                    # These files are already compact account/password text.
+                    # ZIP_STORED avoids a long CPU-bound compression pass and
+                    # still provides one convenient multi-category download.
                     with _zipfile.ZipFile(body, 'w',
-                                          _zipfile.ZIP_DEFLATED) as bundle:
+                                          _zipfile.ZIP_STORED) as bundle:
                         for status, part, lines in parts:
                             bundle.write(
                                 part, arcname=_export_part_name(status, lines))
@@ -3642,10 +3866,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'error': '无法识别 num 参数，请确认地址里有 num=数字'})
             try:
                 validate_proxy_api(fixed)
-                save_api(fixed)
+                storage = save_api(fixed)
             except (OSError, ValueError) as exc:
                 return self._json({'error': f'保存接口失败: {exc}'})
-            return self._json({'ok': True, 'api': mask_api(fixed)})
+            return self._json({'ok': True, 'api': mask_api(fixed),
+                               'storage': storage})
+        if self.path.startswith('/api/set-global-task-settings'):
+            try:
+                settings, storage = save_global_task_settings(payload)
+            except (OSError, ValueError) as exc:
+                return self._json({'error': f'保存全局参数失败: {exc}'})
+            return self._json({'ok': True, 'task_defaults': settings,
+                               'storage': storage})
         if self.path.startswith('/api/login'):
             if str(payload.get('password') or '') != PASSWORD:
                 return self._json({'error': '密码不对'})
@@ -4124,6 +4356,7 @@ align-items:center;justify-content:center;backdrop-filter:blur(2px)}
         <label class="chk"><input type="checkbox" id="vweb"> 默认按 SPD 判断；勾选后 secondaryAuth / au=repair 做 Web 复核，以 Web 结果为准</label>
         <label class="chk" style="margin-top:8px"><input type="checkbox" id="asproxy"> 公共头走代理 <span style="color:var(--amber);font-size:11px">（机房 IP 直连 sidestore 超时时勾）</span></label>
         <label class="chk" style="margin-top:8px"><input type="checkbox" id="debugMode"> 调试模式 <span style="color:var(--amber);font-size:11px">（完整业务明细落库，正常任务不要勾）</span></label>
+        <div class="hint" id="globalSettingsHint" style="margin-top:8px">全局参数正在读取…</div>
       </div>
 
       <div class="task-actions">
@@ -4420,6 +4653,22 @@ $('pwd').addEventListener('keydown', e => { if(e.key==='Enter') login(); });
 $('logout').onclick = e => { e.preventDefault(); document.cookie='gsa_auth=; Max-Age=0; path=/'; location.reload(); };
 
 /* ---- 代理接口 ---- */
+function applyGlobalTaskDefaults(settings){
+  if(!settings || typeof settings !== 'object') return;
+  const numbers = {
+    total_concurrency:'totalConcurrency', core_count:'coreCount',
+    per_ip:'perip', ip_ttl:'ttl', otp_reuse:'otpreuse', retry:'retry',
+    timeout:'timeout', device_max_uses:'deviceMaxUses'
+  };
+  for(const [key,id] of Object.entries(numbers)){
+    if(settings[key] != null) $(id).value = String(settings[key]);
+  }
+  const checks = {verify_web:'vweb', anisette_proxy:'asproxy', debug_mode:'debugMode'};
+  for(const [key,id] of Object.entries(checks)){
+    if(settings[key] != null) $(id).checked = Boolean(settings[key]);
+  }
+  syncConcurrency();
+}
 async function loadApi(){
   try{
     const r = await (await fetch('/api/api-config')).json();
@@ -4429,6 +4678,12 @@ async function loadApi(){
     if(r.api) $('api').placeholder = '已配置：' + r.api + '（要更换请粘贴完整新接口）';
     $('apiState').textContent = r.configured ? '已配置' : '未配置';
     $('apiState').style.color = r.configured ? 'var(--green)' : 'var(--red)';
+    $('apiHint').textContent = r.storage ? '全局配置：' + r.storage : '';
+    $('apiHint').style.color = 'var(--dim)';
+    applyGlobalTaskDefaults(r.task_defaults);
+    $('globalSettingsHint').textContent = '全局参数：'
+      + (r.task_defaults_storage || r.storage || '未保存');
+    $('globalSettingsHint').style.color = 'var(--dim)';
   }catch(e){}
 }
 async function saveApiFn(){
@@ -4438,7 +4693,8 @@ async function saveApiFn(){
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({api:url})})).json();
   if(r.error){ $('apiHint').textContent = r.error; $('apiHint').style.color='var(--red)'; }
-  else { $('apiHint').textContent = '已保存：' + r.api;
+  else { $('apiHint').textContent = '已全局保存：' + r.api
+           + (r.storage ? ' · ' + r.storage : '');
          $('apiHint').style.color='var(--green)';
          $('api').value = '';
          $('api').placeholder = '已配置：' + r.api + '（要更换请粘贴完整新接口）';
@@ -4491,8 +4747,8 @@ function renderUploadCounts(counts, kind='txt'){
   const target = $('uploadCounts');
   if(!counts || !counts.available){
     target.textContent = kind === 'zip'
-      ? 'ZIP 上传完成后安全解压并立即后台解析；期间可直接开始验证'
-      : '上传完成后立即后台解析；总数持续增加，期间可直接开始验证';
+      ? 'ZIP 上传完成后安全解压；点击开始后边读取边验证'
+      : '上传完成后不预解析；点击开始后边读取边验证';
     return;
   }
   target.textContent = `总行数：${num(Number(counts.physical_lines || 0))} 行 · 空行：${num(Number(counts.empty_lines || 0))} 行\n` +
@@ -4610,7 +4866,7 @@ async function upload(file){
     if(!res || res.error) throw new Error((res&&res.error)||'账号分析没有返回结果');
     try{ localStorage.removeItem(resumeKey); }catch(e){}
     shownAccounts = res.path || shownAccounts;
-    renderAccounts(res);
+    renderAccounts(res, true);
     // Refreshing the history list must not hold the ready file's Start button.
     loadAccountHistory().catch(()=>{});
     progress.classList.add('done');
@@ -4618,9 +4874,7 @@ async function upload(file){
     percentLabel.textContent = '100%';
     detail.textContent = `已完成 · ${(file.size/1073741824).toFixed(2)} GB`;
     status.style.color = 'var(--green)';
-    $('hint').textContent = res.preparing
-      ? `已上传 ${res.name}：正在后台解析，可立即开始验证`
-      : `已上传 ${res.name}：可开始验证`;
+    $('hint').textContent = `已上传 ${res.name}：未预解析，可开始验证`;
     $('hint').style.color = 'var(--green)';
   }catch(e){
     const msg = e.message || e;
@@ -4674,8 +4928,60 @@ let accountPreparationActive = false;
 let accountLoadRunning = false;
 let accountParsedTotal = 0;
 let showAccountTotal = false;
-function renderAccounts(a){
+let preferAccountTotal = false;
+let selectedSourcePending = false;
+let queuedSourcePending = false;
+function hasTaskEvidence(d){
+  if(!d) return false;
+  return Boolean(d.running || d.task_id || d.finished || d.stop_reason ||
+    Number(d.done||0) || Number(d.total||0) || Number(d.incomplete||0));
+}
+function dashboardTotal(d, done){
+  const incomplete = Math.max(0, Number(d.incomplete) || 0);
+  const sameRunningTask = d.running && LAST && LAST.running &&
+    String(d.task_id || '') === String(LAST.task_id || '');
+  const liveTotal = Math.max(Number(d.total) || 0, done + incomplete, done,
+    sameRunningTask ? Number(LAST.total)||0 : 0);
+  return (!d.running && showAccountTotal &&
+          (preferAccountTotal || !hasTaskEvidence(d)))
+    ? accountParsedTotal : liveTotal;
+}
+function resetSelectedSourceView(a){
+  // A newly selected input is a new, not-yet-started task context.  Never mix
+  // its growing parse total with the previous task's done/rate/categories.
+  selectedSourcePending = true;
+  queuedSourcePending = false;
+  showAccountTotal = true;
+  preferAccountTotal = true;
+  HIST = null;
+  RESULT_TASK_ID = '';
+  RESULT_TASK_LABEL = '';
+  RESULT_QUERY = '';
+  RESULT_PAGE = 1;
+  $('filter').value = 'all';
+  $('resultSearch').value = '';
+  updateResultContext();
+  LAST = {running:false, finished:false, selected_source:true,
+          total:accountParsedTotal, done:0, by_status:{}, recent:[]};
+  setStat('sTotal', accountParsedTotal);
+  for(const id of ['sDone','sLeft','sValid','sWrong','sLock','sInactive',
+                    's2fa','sNF','sTO','sOther']) setStat(id, id === 'sLeft' ? accountParsedTotal : 0);
+  $('sRate').textContent = '0.0';
+  renderSkippedCount(0);
+  $('bar').style.width = '0%';
+  $('pText').textContent = a && a.preparing
+    ? `0 / 已发现 ${num(accountParsedTotal)}` : `0 / ${num(accountParsedTotal)}`;
+  $('pPct').textContent = a && a.preparing ? '读取中' : '0.0%';
+  $('pSpeed').textContent = '0 条/小时';
+  $('runtimeLabel').textContent = '等待开始';
+  $('runtime').textContent = '00:00:00';
+  $('stateTag').innerHTML = '<span class="dot" style="background:var(--blue)"></span>新文件已选择 · 等待开始';
+  $('modeHint').textContent = '旧任务已归档；当前面板属于新文件';
+  renderRows();
+}
+function renderAccounts(a, explicitSelection=false){
   if(!a || a.error){ $('accInfo').textContent = a ? a.error : ''; return; }
+  if(explicitSelection) preferAccountTotal = true;
   accountPreparationActive = Boolean(a.preparing);
   if(a.empty_selection){
     accountParsedTotal = 0;
@@ -4689,9 +4995,12 @@ function renderAccounts(a){
   $('accName').textContent = a.name || '';
   renderUploadCounts(a.upload_counts);
   accountParsedTotal = Math.max(0, Number(a.valid_total ?? a.total)||0);
-  showAccountTotal = true;
+  if(explicitSelection && !a.reset_task_view) queuedSourcePending = true;
+  if(a.reset_task_view && !selectedSourcePending) resetSelectedSourceView(a);
+  const preserveTaskTotal = !preferAccountTotal && hasTaskEvidence(LAST);
+  showAccountTotal = !preserveTaskTotal;
   $('accInfo').textContent = '';
-  if(!(LAST && LAST.running)) setStat('sTotal', accountParsedTotal);
+  if(showAccountTotal && !(LAST && LAST.running)) setStat('sTotal', accountParsedTotal);
 }
 
 let accountHistoryFiles = [];
@@ -4775,7 +5084,7 @@ $('useLocalFile').addEventListener('click', async () => {
     $('accInfo').textContent=result.error; $('accInfo').style.color='var(--red)'; return;
   }
   shownAccounts = result.path || path;
-  renderAccounts(result);
+  renderAccounts(result, true);
   $('accInfo').style.color='var(--green)';
   $('hint').textContent='已直接使用本地文件：未上传、未复制、未建立全量索引';
   $('hint').style.color='var(--green)';
@@ -4793,7 +5102,7 @@ $('accountHistory').addEventListener('change', async e => {
     return;
   }
   shownAccounts = result.path || shownAccounts;
-  renderAccounts(result);
+  renderAccounts(result, true);
   $('accInfo').style.color = 'var(--green)';
   $('hint').textContent = `已选择服务器文件：${result.name}`;
   $('hint').style.color = 'var(--green)';
@@ -4824,7 +5133,7 @@ $('deleteAccountFiles').addEventListener('click', async () => {
     await loadAccountHistory();
     return;
   }
-  if(result.accounts) renderAccounts(result.accounts);
+  if(result.accounts) renderAccounts(result.accounts, true);
   shownAccounts = result.accounts?.path || shownAccounts;
   $('accInfo').style.color = 'var(--green)';
   $('hint').textContent = `已删除 ${result.deleted_count} 个历史文件`;
@@ -4900,56 +5209,82 @@ async function toggleDiagnostics(){
   applyDiagnosticState(state);
 }
 
-const DEVICE_MAX_USES_KEY = 'gsa.device_max_uses';
-const TASK_SETTINGS_KEY = 'gsa.task_settings.v1';
 const TASK_NUMBER_FIELDS = {
   totalConcurrency:[1,16000], coreCount:[1,64], perip:[1,50], ttl:[10,600],
   otpreuse:[0,50], retry:[0,5], timeout:[3,120], deviceMaxUses:[0,100000],
   startLine:[1,2147483647]
 };
 const TASK_CHECK_FIELDS = ['vweb','asproxy','debugMode'];
+const GLOBAL_TASK_NUMBER_FIELDS = ['totalConcurrency','coreCount','perip','ttl',
+  'otpreuse','retry','timeout','deviceMaxUses'];
+const GLOBAL_TASK_CHECK_FIELDS = ['vweb','asproxy','debugMode'];
 function clampSetting(id, raw){
   const [low, high] = TASK_NUMBER_FIELDS[id];
   const fallback = Number.parseInt($(id).defaultValue, 10) || low;
   return Math.max(low, Math.min(high, Number.parseInt(raw, 10) || (low === 0 ? 0 : fallback)));
 }
-function restoreTaskSettings(){
-  let saved = {};
+function clearLegacyTaskSettings(){
+  // Task inputs are per-page values, not global defaults.  Remove values left
+  // by older builds so a previous start line (for example 2,500,000) cannot
+  // return after an upgrade.  Upload resume keys remain separate and intact.
   try{
-    const raw = localStorage.getItem(TASK_SETTINGS_KEY);
-    if(raw) saved = JSON.parse(raw) || {};
-    // 兼容旧版仅保存设备使用上限的键。
-    if(saved.deviceMaxUses === undefined){
-      const legacy = localStorage.getItem(DEVICE_MAX_USES_KEY);
-      if(legacy !== null && /^\d+$/.test(legacy)) saved.deviceMaxUses = Number(legacy);
-    }
+    localStorage.removeItem('gsa.task_settings.v1');
+    localStorage.removeItem('gsa.device_max_uses');
   }catch(e){}
-  for(const id of Object.keys(TASK_NUMBER_FIELDS)){
-    if(saved[id] !== undefined) $(id).value = String(clampSetting(id, saved[id]));
-  }
-  for(const id of TASK_CHECK_FIELDS){
-    if(saved[id] !== undefined) $(id).checked = Boolean(saved[id]);
-  }
-  syncConcurrency();
 }
-function saveTaskSettings(){
-  const saved = {};
+function currentTaskSettings(){
+  const current = {};
   for(const id of Object.keys(TASK_NUMBER_FIELDS)){
-    saved[id] = clampSetting(id, $(id).value);
-    $(id).value = String(saved[id]);
+    current[id] = clampSetting(id, $(id).value);
+    $(id).value = String(current[id]);
   }
-  for(const id of TASK_CHECK_FIELDS) saved[id] = $(id).checked;
-  try{
-    localStorage.setItem(TASK_SETTINGS_KEY, JSON.stringify(saved));
-    localStorage.setItem(DEVICE_MAX_USES_KEY, String(saved.deviceMaxUses));
-  }catch(e){}
+  for(const id of TASK_CHECK_FIELDS) current[id] = $(id).checked;
   syncConcurrency();
-  return saved;
+  return current;
+}
+function globalTaskSettingsPayload(){
+  return {
+    total_concurrency:clampSetting('totalConcurrency',$('totalConcurrency').value),
+    core_count:clampSetting('coreCount',$('coreCount').value),
+    per_ip:clampSetting('perip',$('perip').value),
+    ip_ttl:clampSetting('ttl',$('ttl').value),
+    otp_reuse:clampSetting('otpreuse',$('otpreuse').value),
+    retry:clampSetting('retry',$('retry').value),
+    timeout:clampSetting('timeout',$('timeout').value),
+    device_max_uses:clampSetting('deviceMaxUses',$('deviceMaxUses').value),
+    verify_web:$('vweb').checked,
+    anisette_proxy:$('asproxy').checked,
+    debug_mode:$('debugMode').checked
+  };
+}
+let globalSettingsSaveTimer = null;
+function scheduleGlobalTaskSettingsSave(){
+  clearTimeout(globalSettingsSaveTimer);
+  $('globalSettingsHint').textContent = '全局参数待保存…';
+  globalSettingsSaveTimer = setTimeout(saveGlobalTaskSettings, 250);
+}
+async function saveGlobalTaskSettings(){
+  try{
+    const response = await fetch('/api/set-global-task-settings',{
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(globalTaskSettingsPayload())});
+    const result = await response.json();
+    if(!response.ok || result.error) throw new Error(result.error || `HTTP ${response.status}`);
+    applyGlobalTaskDefaults(result.task_defaults);
+    $('globalSettingsHint').textContent = '全局参数已保存：' + result.storage;
+    $('globalSettingsHint').style.color = 'var(--green)';
+  }catch(e){
+    $('globalSettingsHint').textContent = '全局参数保存失败：' + (e.message || e);
+    $('globalSettingsHint').style.color = 'var(--red)';
+  }
+}
+for(const id of [...GLOBAL_TASK_NUMBER_FIELDS,...GLOBAL_TASK_CHECK_FIELDS]){
+  $(id).addEventListener('change', scheduleGlobalTaskSettingsSave);
 }
 
 async function start(){
   if(uploadSelectionPending || taskStartPending || (LAST && LAST.running)) return;
-  const settings = saveTaskSettings();
+  const settings = currentTaskSettings();
   const body = {threads:+$('threads').value, limit:0,
     total_concurrency:settings.totalConcurrency,
     processes:+$('processes').value, verify_web:$('vweb').checked,
@@ -4982,6 +5317,8 @@ async function start(){
   }
 }
 function resetResultsForNewTask(total, taskId = ''){
+  selectedSourcePending = false;
+  queuedSourcePending = false;
   HIST = null;
   RESULT_TASK_ID = '';
   RESULT_TASK_LABEL = '';
@@ -4994,6 +5331,7 @@ function resetResultsForNewTask(total, taskId = ''){
   $('resultPrev').disabled = true;
   $('resultNext').disabled = true;
   showAccountTotal = false;
+  preferAccountTotal = false;
   accountPreparationActive = false;
   updateResultContext();
   const known = Number($('startLine').value || 1) === 1 ? accountParsedTotal : 0;
@@ -5069,12 +5407,6 @@ function syncConcurrency(){
 $('totalConcurrency').addEventListener('input', syncConcurrency);
 $('coreCount').addEventListener('input', syncConcurrency);
 syncConcurrency();
-for(const id of Object.keys(TASK_NUMBER_FIELDS)){
-  $(id).addEventListener('change', saveTaskSettings);
-}
-for(const id of TASK_CHECK_FIELDS){
-  $(id).addEventListener('change', saveTaskSettings);
-}
 
 /* ---- 导出 ---- */
 let EXPORT_TIMER = null;
@@ -5368,6 +5700,17 @@ async function tick(){
     return;
   }
   finally{ clearTimeout(timeout); TICK_RUNNING = false; }
+  if(queuedSourcePending && !d.running) resetSelectedSourceView({preparing:true});
+  if(selectedSourcePending && !d.running){
+    // /api/live still represents the just-finished historical task until the
+    // next Start.  Present a clean source-preview frame instead of combining
+    // that task's counters with the new file's asynchronously discovered total.
+    d = {...d, error:null, running:false, finished:false, selected_source:true,
+         status:'ready', stop_reason:'', stop_message:'', total:accountParsedTotal,
+         done:0, incomplete:0, rate:0, per_hour:0, eta:null, elapsed:0,
+         by_status:{}, by_retry:{}, recent:[], retried:0, retry_waiting:0,
+         worker_stages:{current:{}, wall_seconds:{}}};
+  }
   // 准备页没有 live.json 时仍先显示设备数，不能被提示分支提前截断。
   renderDevicePool(d);
   if(d.error){
@@ -5377,16 +5720,11 @@ async function tick(){
   }
   const by = d.by_status || {};
   const done = Number(d.done) || 0;
-  const sameRunningTask = d.running && LAST && LAST.running &&
-    String(d.task_id || '') === String(LAST.task_id || '');
-  const liveTotal = Math.max(Number(d.total) || 0, done,
-    sameRunningTask ? Number(LAST.total)||0 : 0);
-  const total = (!d.running && showAccountTotal)
-    ? Math.max(accountParsedTotal, done) : liveTotal;
+  const total = dashboardTotal(d, done);
   if(d.running) d.total = total;
   setStat('sTotal', total); setStat('sDone', done);
   $('sTotal').title = d.total_is_estimate
-    ? '流式任务：当前为已发现/预解析数量，最终总数以读取完成为准' : '';
+    ? '流式任务：当前为验证字节流已发现数量，最终总数以读取完成为准' : '';
   setStat('sLeft', Math.max(0, total-done));
   $('sRate').textContent = (d.rate||0).toFixed(1);
   setStat('sValid', by.valid);
@@ -5410,7 +5748,8 @@ async function tick(){
   const hh = String(Math.floor(elapsed/3600)).padStart(2,'0');
   const mm = String(Math.floor(elapsed%3600/60)).padStart(2,'0');
   const ss = String(elapsed%60).padStart(2,'0');
-  $('runtimeLabel').textContent = d.running ? '已运行' : (d.finished ? '本次用时' : '已运行');
+  $('runtimeLabel').textContent = d.selected_source ? '等待开始'
+    : d.running ? '已运行' : (d.finished ? '本次用时' : '已运行');
   $('runtime').textContent = `${hh}:${mm}:${ss}`;
   $('runtime').title = d.started ? `启动 ${d.started}` : '';
   $('backend').textContent = [d.backend, d.engine].filter(Boolean).join('·') || '--';
@@ -5499,6 +5838,8 @@ async function tick(){
     ? d.pause_requested
       ? `<span class="dot" style="background:var(--amber)"></span>正在暂停 · 等待已领取线程完成`
       : `<span class="dot" style="background:var(--blue)"></span>${startupActive ? '启动中 · '+(startupLabels[startup.phase] || '初始化') : '运行中'}`
+    : d.selected_source
+      ? `<span class="dot" style="background:var(--blue)"></span>新文件已选择 · 等待开始`
     : d.finished
       ? `<span class="dot" style="background:var(--green)"></span>${d.status==='complete'?'已完成':'部分完成'}`
       : `<span class="dot" style="background:#9ca3af"></span>已停止 · ${esc(stoppedReason)}`;
@@ -5517,13 +5858,15 @@ async function tick(){
   const cleanup = d.successful_cleanup || {};
   $('modeHint').textContent = startupActive
     ? (startup.message || '正在初始化')
+    : d.selected_source
+      ? '旧任务已归档；当前面板属于新文件'
     : cleanup.removed_lines
       ? `已自动删除 ${num(cleanup.removed_lines)} 条同邮箱冗余数据`
       : d.incomplete ? `⚠ 缺 ${num(d.incomplete)} 条` : '本地执行';
 
   LAST = d;
   const want = $('filter').value;
-  if(!RESULT_TASK_ID && !RESULT_QUERY) loadHistory(want || 'all', true);
+  if(!selectedSourcePending && !RESULT_TASK_ID && !RESULT_QUERY) loadHistory(want || 'all', true);
   else if(!HIST) renderRows();
 
   if(d.running && !uploadSelectionPending && !showAccountTotal &&
@@ -5779,7 +6122,7 @@ async function loadAccounts(path){
     renderAccounts(a);
   }finally{ accountLoadRunning = false; }
 }
-restoreTaskSettings(); loadAccounts(); loadAccountHistory(); loadLocalFileCapability();
+clearLegacyTaskSettings(); loadAccounts(); loadAccountHistory(); loadLocalFileCapability();
 setInterval(()=>{ if(accountPreparationActive) loadAccounts(); }, 1000);
 loadDiagnosticState();
 tick(); setInterval(tick, 1000);
